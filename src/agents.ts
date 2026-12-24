@@ -87,7 +87,7 @@ export class Swarm {
 
 	async start(): Promise<void> {
 		const { config } = this;
-		const models = await createModels(config.agentDir);
+		const models = await createModels(config);
 		const storage = await openNodeSqliteStorage(config.database);
 
 		this.registry = createRegistry();
@@ -321,13 +321,13 @@ export class Swarm {
 		});
 	}
 
-	/** Which agent this conversation is, for the prompt. */
+	/** Which agent this conversation is, for the prompt. Korean: the prompts are Korean. */
 	private async callerLine(conversationId: number): Promise<string | undefined> {
-		if (conversationId === SUPERVISOR_CONVERSATION) return "You are the swarm supervisor.";
+		if (conversationId === SUPERVISOR_CONVERSATION) return "너는 이 스웜의 슈퍼바이저다.";
 		const state: SwarmState = (await this.harness.snapshot(SwarmStateDoc, BACKGROUND_CONTEXT)) ?? emptyState();
 		const project = projectOfConversation(state, conversationId);
-		if (project) return `You are the project agent for ${project.name} (${project.repo}), working in ${project.path}.`;
-		return "You are a subagent working on one delegated task.";
+		if (project) return `너는 ${project.name} (${project.repo}) 프로젝트 에이전트다. 작업 디렉터리는 ${project.path}다.`;
+		return "너는 위임받은 작업 하나를 수행하는 서브에이전트다.";
 	}
 
 	private async onRunEnd(end: RunEnd, conversationId: number, _context: Context): Promise<void> {
@@ -339,10 +339,10 @@ export class Swarm {
 		const wait = Math.round(this.config.runtime.failureBackoffMs / 60_000);
 		const detail =
 			failure === "authentication"
-				? `The model rejected the credentials or the model is not available: ${end.detail ?? end.reason}. Retrying will not help; fix the auth and the next run continues.`
+				? `모델이 자격증명을 거부했거나 해당 모델을 쓸 수 없습니다: ${end.detail ?? end.reason}. 다시 시도해도 해결되지 않으니 인증을 고치면 다음 실행이 이어집니다.`
 				: failure === "usage"
-					? `The provider refused the request for quota or rate reasons: ${end.detail ?? end.reason}. Waiting ${wait} minutes, then resuming.`
-					: `No answer (${end.reason})${end.detail ? `: ${end.detail}` : "."} Waiting ${wait} minutes, then resuming.`;
+					? `사용량이나 요청 한도 때문에 제공자가 요청을 거부했습니다: ${end.detail ?? end.reason}. ${wait}분 뒤에 이어서 진행합니다.`
+					: `응답을 받지 못했습니다(${end.reason})${end.detail ? `: ${end.detail}` : "."} ${wait}분 뒤에 이어서 진행합니다.`;
 		// An authentication problem needs a human, so it is reported and not retried; everything
 		// else resumes on its own after the configured wait.
 		await this.notice(conversationId, "api_failure", detail, failure !== "authentication");

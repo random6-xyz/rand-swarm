@@ -9,6 +9,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { loadDotEnv } from "../src/config.ts";
 
 export interface Scratch {
 	/** Root of the temporary environment. */
@@ -32,6 +33,8 @@ const MODEL = { provider: "openkodo", model: "deepseek-v4.1-flash-1214" };
 
 /** Create the scratch environment, or return the one a previous call made. */
 export function scratch(options: ScratchOptions = {}): Scratch {
+	// The scratch directory has no .env of its own, so the repository's supplies the API key.
+	loadDotEnv(new URL("..", import.meta.url).pathname);
 	const root = process.argv[2] ?? mkdtempSync(join(tmpdir(), "rand-swarm-probe-"));
 	mkdirSync(root, { recursive: true });
 

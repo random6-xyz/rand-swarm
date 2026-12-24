@@ -78,6 +78,8 @@ async function main(): Promise<void> {
 }
 
 main().catch((error) => {
-	console.error(`rand-swarm: ${(error as Error).stack ?? String(error)}`);
+	const failure = error as Error;
+	console.error(`rand-swarm: ${failure?.message ?? String(error)}`);
+	if (process.env.DEBUG && failure?.stack) console.error(failure.stack);
 	process.exit(1);
 });

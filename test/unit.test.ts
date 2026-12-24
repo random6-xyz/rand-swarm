@@ -8,7 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { classify } from "../src/agents.ts";
-import { ConfigError, loadConfig } from "../src/config.ts";
+import { ConfigError, loadConfig, loadDotEnv } from "../src/config.ts";
+import { createModels } from "../src/models.ts";
 import { formatNotice, splitMessage } from "../src/discord.ts";
 import { acquireLock } from "../src/lock.ts";
 
@@ -74,11 +75,11 @@ test("discord: long text is split on a boundary Discord accepts", () => {
 	assert.equal(chunks.join("\n").replace(/\s+/g, " ").trim(), text.replace(/\s+/g, " ").trim());
 });
 
-test("discord: notices carry a title and the project", () => {
-	const text = formatNotice({ kind: "pr_merged", project: "demo", detail: "#12 landed" });
-	assert.match(text, /Pull request merged/);
+test("discord: notices carry a Korean title and the project", () => {
+	const text = formatNotice({ kind: "pr_merged", project: "demo", detail: "#12 반영" });
+	assert.match(text, /PR 머지/);
 	assert.match(text, /demo/);
-	assert.match(text, /#12 landed/);
+	assert.match(text, /#12 반영/);
 });
 
 test("failure classification: auth is not retried, quota is waited out", () => {
@@ -88,6 +89,29 @@ test("failure classification: auth is not retried, quota is waited out", () => {
 	assert.equal(classify("model_error", "insufficient quota"), "usage");
 	assert.equal(classify("model_error", "connection reset"), "other");
 	assert.equal(classify("interrupted", "restart cut the run off"), "other");
+});
+
+test("env: the deployment's .env fills gaps but never overrides the environment", () => {
+	const dir = mkdtempSync(join(tmpdir(), "rand-swarm-test-"));
+	writeFileSync(join(dir, ".env"), "# comment\nRAND_SWARM_TEST_A=from-file\nRAND_SWARM_TEST_B=from-file\n");
+	process.env.RAND_SWARM_TEST_A = "from-env";
+	delete process.env.RAND_SWARM_TEST_B;
+	loadDotEnv(dir);
+	assert.equal(process.env.RAND_SWARM_TEST_A, "from-env");
+	assert.equal(process.env.RAND_SWARM_TEST_B, "from-file");
+	delete process.env.RAND_SWARM_TEST_A;
+	delete process.env.RAND_SWARM_TEST_B;
+});
+
+test("models: a missing provider key fails at boot and names the variable", async () => {
+	const previous = process.env.OPENKODO_API_KEY;
+	delete process.env.OPENKODO_API_KEY;
+	try {
+		const config = loadConfig(configFile(MINIMAL));
+		await assert.rejects(() => createModels(config), /OPENKODO_API_KEY/);
+	} finally {
+		if (previous !== undefined) process.env.OPENKODO_API_KEY = previous;
+	}
 });
 
 test("lock: one holder at a time, and a stale lock is taken over", () => {

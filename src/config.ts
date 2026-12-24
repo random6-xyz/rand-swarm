@@ -1,9 +1,8 @@
 /**
- * config.yaml loading. Everything the swarm needs to boot comes from one file plus a
- * handful of environment overrides. Validation fails fast with a readable message.
+ * config.yaml loading. Everything the swarm needs to boot comes from one file, the `.env`
+ * beside it, and a few environment variables. Validation fails fast with a readable message.
  */
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 
@@ -61,11 +60,14 @@ export interface SwarmConfig {
 		/** Idle pulse of the supervisor loop; 0 disables it. */
 		sweepIntervalMs: number;
 	};
-	/** Agent directory holding models.json and auth.json. */
-	agentDir: string;
+	/** Provider and model definitions: rand-swarm's own models.json, never the Pi agent's. */
+	modelsPath: string;
 }
 
 const THINKING_LEVELS: ThinkingLevel[] = ["off", "low", "medium", "high", "xhigh", "max"];
+
+/** rand-swarm's own provider definitions, next to the code that reads them. */
+const DEFAULT_MODELS_PATH = new URL("../models.json", import.meta.url).pathname;
 
 export class ConfigError extends Error {}
 
@@ -178,9 +180,32 @@ export function resolveConfigPath(explicit?: string): string {
 	return resolve(process.cwd(), "config.yaml");
 }
 
+/**
+ * Load the `.env` beside config.yaml into the environment, without overriding anything already
+ * set. The swarm's secrets live in its own files, so it does not depend on how it was started.
+ */
+export function loadDotEnv(directory: string): void {
+	const path = join(directory, ".env");
+	if (!existsSync(path)) return;
+	for (const raw of readFileSync(path, "utf8").split("\n")) {
+		const line = raw.trim();
+		if (line === "" || line.startsWith("#")) continue;
+		const eq = line.indexOf("=");
+		if (eq <= 0) continue;
+		const key = line.slice(0, eq).trim();
+		let value = line.slice(eq + 1).trim();
+		if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+			value = value.slice(1, -1);
+		}
+		if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+		if (process.env[key] === undefined) process.env[key] = value;
+	}
+}
+
 export function loadConfig(explicit?: string): SwarmConfig {
 	const source = resolveConfigPath(explicit);
 	if (!existsSync(source)) fail(`config: no config file at ${source} (copy config.example.yaml to config.yaml)`);
+	loadDotEnv(dirname(source));
 	let parsed: unknown;
 	try {
 		parsed = parseYaml(readFileSync(source, "utf8"));
@@ -196,9 +221,7 @@ export function loadConfig(explicit?: string): SwarmConfig {
 		model: optional(parsed, "agents.defaults.model"),
 	};
 	const baseBranch = optional(parsed, "git.baseBranch") ?? "main";
-	const agentDir = resolve(
-		optional(parsed, "agentDir") ?? process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"),
-	);
+	const modelsPath = resolve(baseDir, optional(parsed, "models") ?? DEFAULT_MODELS_PATH);
 	const projectNumber = optional(parsed, "github.projectNumber");
 
 	const allowedUserIds: string[] = [];
@@ -236,7 +259,7 @@ export function loadConfig(explicit?: string): SwarmConfig {
 			failureBackoffMs: number(parsed, "runtime.failureBackoffMs", 300_000),
 			sweepIntervalMs: number(parsed, "runtime.sweepIntervalMs", 900_000),
 		},
-		agentDir,
+		modelsPath,
 	};
 
 	if (config.discord.enabled) {

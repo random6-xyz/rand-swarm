@@ -412,13 +412,14 @@ export interface Notice {
 	detail: string;
 }
 
+/** Titles posted to Discord: the swarm talks to people in Korean, always. */
 const TITLES: Record<Notice["kind"], string> = {
-	issue_resolved: "Issue resolved",
-	pr_merged: "Pull request merged",
-	issues_exhausted: "No open issues left",
-	security: "Security problem fixed",
-	breaking_change: "Breaking change",
-	api_failure: "API failure",
+	issue_resolved: "이슈 해결",
+	pr_merged: "PR 머지",
+	issues_exhausted: "열린 이슈 없음",
+	security: "보안 문제",
+	breaking_change: "호환성 깨지는 변경",
+	api_failure: "API 실패",
 };
 
 const PREFIX: Record<Notice["kind"], string> = {

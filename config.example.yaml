@@ -1,13 +1,13 @@
 # rand-swarm configuration. Copy to config.yaml and edit.
-# Secrets come from the environment: DISCORD_BOT_TOKEN, and GH_TOKEN for `gh` when the
-# machine's own `gh auth` is not what you want the swarm to use.
+# Secrets come from the environment (a .env beside this file): DISCORD_BOT_TOKEN, and the model
+# provider's key named by models.json (OPENKODO_API_KEY). The swarm never reads the machine's
+# Pi agent credentials; the `gh` CLI's own login is the one thing it borrows.
 
 # Where state.sqlite lives. Relative paths are resolved against this file's directory.
 dataDir: data
 
-# Pi agent directory holding models.json and auth.json. Defaults to $PI_CODING_AGENT_DIR,
-# then ~/.pi/agent.
-# agentDir: /home/you/.pi/agent
+# Provider and model definitions. Defaults to models.json next to the source code.
+# models: models.json
 
 agents:
   defaults:

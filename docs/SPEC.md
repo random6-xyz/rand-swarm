@@ -19,10 +19,26 @@ disagree, one of them is a bug.
 - Debian server, Node.js 22.19+ (Node 26 is what it runs on), TypeScript executed directly by
   Node's type stripping — there is no build step and no output directory.
 - Pi Durable 1.11.0, `@earendil-works/pi-codemode` 1.11.0, Node's built-in `node:sqlite`.
-- Models: OpenKodo / DeepSeek 4.1, resolved through the existing `~/.pi/agent/models.json` and
-  `~/.pi/agent/auth.json`. Nothing about model credentials lives in this repository.
+- Models: OpenKodo / DeepSeek 4.1, defined by `models.json` in this repository and keyed by
+  `OPENKODO_API_KEY` from the swarm's own `.env`. **The swarm never reads the machine's Pi agent
+  credentials** — no `~/.pi/agent/models.json`, no `auth.json`, no `$PI_CODING_AGENT_DIR`. The one
+  credential it borrows from the machine is the `gh` CLI's own login, which `gh` reads itself.
 - The Discord bot is our own client (`src/discord.ts`), derived from the `pi-discord-bridge`
-  extension that already runs on this machine.
+  extension that already runs on this machine, authenticated with the swarm's own bot token
+  (`DISCORD_BOT_TOKEN` in `.env`).
+
+## Language policy
+
+- **Discord is Korean.** Every message an agent sends to a person — a `notify`, a fixed notice,
+  a reply — is written in Korean, whatever language the user wrote in.
+- **Repo artifacts follow the project.** Commits, code, comments, issue and pull-request titles
+  and bodies follow the project's own conventions (its `AGENTS.md`, or its existing practice,
+  usually English). A project's docs language never changes how its agent talks to a person.
+- **This repository is English.** Code, comments, docs, and configuration examples here are
+  English. The prompts under `prompts/` are the exception: they are written in Korean, because
+  they are what the agents read when they speak to Korean users.
+- Anything that does not live in this repository — a deployment's `config.yaml`, its `.env`,
+  operator notes — may be Korean.
 
 ## Architecture
 
@@ -130,6 +146,7 @@ systemd runs `swarm.sh start`; `swarm.sh` is the only entry point a human uses.
 ```text
 rand-swarm/
 ├── package.json
+├── models.json                # providers and models; apiKey names an env var (no secrets)
 ├── config.example.yaml        # copy to config.yaml and edit
 ├── swarm.sh                   # start | stop | restart | status | logs
 ├── docs/SPEC.md               # this document
@@ -141,7 +158,7 @@ rand-swarm/
 │   ├── config.ts              # config.yaml loading and validation
 │   ├── discord.ts             # gateway + REST client, notices
 │   ├── lock.ts                # one writer per database
-│   ├── models.ts              # ~/.pi/agent models and credentials
+│   ├── models.ts              # models.json providers, keys from .env, no stored credentials
 │   ├── provision.ts           # how a project and a subagent conversation is configured
 │   ├── state.ts               # the project registry document
 │   └── tools.ts               # the swarm tool namespace

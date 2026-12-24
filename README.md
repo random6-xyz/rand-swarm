@@ -23,12 +23,21 @@ cp config.example.yaml config.yaml
 $EDITOR config.yaml          # projects, channels, the shared GitHub Project
 
 cp .env.example .env         # or export these yourself
-$EDITOR .env                 # DISCORD_BOT_TOKEN
+$EDITOR .env                 # DISCORD_BOT_TOKEN and OPENKODO_API_KEY
 ```
 
-`config.yaml` and `.env` are git-ignored. Models and their credentials are **not** in this
-repository: the swarm reads `~/.pi/agent/models.json` and `~/.pi/agent/auth.json`, the same files
-the local Pi installation uses. Point `agentDir` elsewhere if they live somewhere else.
+`config.yaml` and `.env` are git-ignored. The swarm is self-contained about credentials: the
+providers and models come from `models.json` in this repository, and each provider's key comes
+from the environment variable that file names (`OPENKODO_API_KEY` for `openkodo`). It **never**
+reads the machine's Pi agent directory — no `~/.pi/agent/models.json`, no `auth.json`. The one
+credential it borrows from the machine is the `gh` CLI's own login.
+
+## Language
+
+Agents always speak to people in Korean, on Discord and everywhere else. What they leave in a
+project's repository — commits, code, issues, pull requests — follows that project's own
+conventions. This repository is written in English; the prompts under `prompts/` are in Korean
+because they are what the agents read.
 
 ## Run
 
@@ -116,11 +125,11 @@ src/codemode.ts   the one tool the model is offered
 src/config.ts     config.yaml loading and validation
 src/discord.ts    gateway + REST client
 src/lock.ts       one writer per database
-src/models.ts     ~/.pi/agent models and credentials
+src/models.ts     models.json providers and their keys from .env
 src/provision.ts  how project and subagent conversations are configured
 src/state.ts      the project registry document
 src/tools.ts      the swarm tool namespace
-prompts/          supervisor, project, subagent instructions
+prompts/          supervisor, project, subagent instructions (Korean)
 ```
 
 KiSS: no build step, no framework, no dashboard.
