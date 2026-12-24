@@ -91,13 +91,14 @@ test("failure classification: auth is not retried, quota is waited out", () => {
 	assert.equal(classify("interrupted", "restart cut the run off"), "other");
 });
 
-test("env: the deployment's .env fills gaps but never overrides the environment", () => {
+test("env: the deployment's .env overrides what the launching shell inherited", () => {
 	const dir = mkdtempSync(join(tmpdir(), "rand-swarm-test-"));
 	writeFileSync(join(dir, ".env"), "# comment\nRAND_SWARM_TEST_A=from-file\nRAND_SWARM_TEST_B=from-file\n");
-	process.env.RAND_SWARM_TEST_A = "from-env";
+	// A Pi agent session exports its own bot token; that must not replace this deployment's.
+	process.env.RAND_SWARM_TEST_A = "from-machine";
 	delete process.env.RAND_SWARM_TEST_B;
 	loadDotEnv(dir);
-	assert.equal(process.env.RAND_SWARM_TEST_A, "from-env");
+	assert.equal(process.env.RAND_SWARM_TEST_A, "from-file");
 	assert.equal(process.env.RAND_SWARM_TEST_B, "from-file");
 	delete process.env.RAND_SWARM_TEST_A;
 	delete process.env.RAND_SWARM_TEST_B;

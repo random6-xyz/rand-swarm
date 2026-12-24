@@ -32,7 +32,7 @@ run() {
     echo "rand-swarm: no config.yaml; copy config.example.yaml to config.yaml first" >&2
     return 1
   fi
-  exec "$NODE_BIN" --env-file-if-exists="$HERE/.env" "$ENTRY"
+  exec "$NODE_BIN" "$ENTRY"
 }
 
 start() {
@@ -46,7 +46,7 @@ start() {
     return 1
   fi
   echo "starting rand-swarm"
-  nohup "$NODE_BIN" --env-file-if-exists="$HERE/.env" "$ENTRY" >>"$LOG_FILE" 2>&1 &
+  nohup "$NODE_BIN" "$ENTRY" >>"$LOG_FILE" 2>&1 &
   echo $! >"$PID_FILE"
   sleep 2
   if running; then

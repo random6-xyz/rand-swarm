@@ -25,7 +25,9 @@ disagree, one of them is a bug.
   credential it borrows from the machine is the `gh` CLI's own login, which `gh` reads itself.
 - The Discord bot is our own client (`src/discord.ts`), derived from the `pi-discord-bridge`
   extension that already runs on this machine, authenticated with the swarm's own bot token
-  (`DISCORD_BOT_TOKEN` in `.env`).
+  (`DISCORD_BOT_TOKEN` in `.env`). The deployment's `.env` **overrides the inherited
+  environment**: a Pi agent shell on this machine exports its own `DISCORD_BOT_TOKEN` (the
+  `pi-agent` bot), and that must never stand in for the `rand-swarm` bot.
 
 ## Language policy
 

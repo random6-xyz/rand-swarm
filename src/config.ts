@@ -181,8 +181,11 @@ export function resolveConfigPath(explicit?: string): string {
 }
 
 /**
- * Load the `.env` beside config.yaml into the environment, without overriding anything already
- * set. The swarm's secrets live in its own files, so it does not depend on how it was started.
+ * Load the `.env` beside config.yaml into the environment. **The swarm's own file wins over
+ * whatever the launching shell inherited**: a Pi agent session on this machine exports its own
+ * DISCORD_BOT_TOKEN (and other PI_* / bot variables), and those must never stand in for the
+ * bot and key this deployment names. A variable missing from `.env` still falls back to the
+ * inherited environment or to config.yaml.
  */
 export function loadDotEnv(directory: string): void {
 	const path = join(directory, ".env");
@@ -198,7 +201,7 @@ export function loadDotEnv(directory: string): void {
 			value = value.slice(1, -1);
 		}
 		if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
-		if (process.env[key] === undefined) process.env[key] = value;
+		process.env[key] = value;
 	}
 }
 
