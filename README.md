@@ -85,10 +85,12 @@ A project agent is a **scheduler**: it reads the repository (`read` only — it 
 subagent. The subagent is the one that edits code.
 
 1. Reads the open issues and pull requests (GitHub) and the repository (`read`).
-2. Picks the most valuable next change and briefs a subagent with `delegate`.
-3. The subagent works in a worktree on its own branch, tests, pushes, and opens a pull request.
-4. The project agent checks the result and the PR state, merges once the checks pass (when the
-   project allows merging), closes the issue with what landed, and tells the supervisor.
+2. Picks the most valuable next changes and briefs subagents with `delegate` — several at once,
+   through `Promise.all` in one code-mode script, so they work in parallel.
+3. Each subagent works in its own worktree and branch, tests, pushes, and opens a pull request.
+4. The project agent checks the result and the PR state, moves the board's Status (`project_status`),
+   merges once the checks pass (when the project allows merging), closes the issue with what
+   landed, and tells the supervisor.
 5. When no issues remain, it has a subagent analyse the repository and files what is worth doing.
 
 Branch protection and CI are never bypassed; security problems are fixed and then reported; a
@@ -109,6 +111,7 @@ npm run probe:shape    # what each kind of conversation is offered
 npm run probe:parallel # two projects working at once
 npm run probe:restart  # SIGKILL, restart, second copy refused
 npm run probe:discord  # a Discord message steers a busy run and its answer is posted back
+npm run probe:delegates # Promise.all delegates run as concurrent subagent conversations
 ```
 
 The probes take a scratch `config.yaml` as an argument and write to a throwaway `dataDir`:

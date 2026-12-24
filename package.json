@@ -15,7 +15,8 @@
     "probe:shape": "node test/shape.mts",
     "probe:parallel": "node test/parallel.mts",
     "probe:restart": "node test/restart.mts",
-    "probe:discord": "node test/discord-reply.mts"
+    "probe:discord": "node test/discord-reply.mts",
+    "probe:delegates": "node test/parallel-delegate.mts"
   },
   "dependencies": {
     "@earendil-works/pi-codemode": "1.11.0",

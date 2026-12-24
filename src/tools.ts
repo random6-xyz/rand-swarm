@@ -112,6 +112,7 @@ const GITHUB_ACTIONS = [
 	"pr_create",
 	"pr_merge",
 	"project_add",
+	"project_status",
 	"repo_view",
 ] as const;
 
@@ -132,6 +133,8 @@ interface GithubArgs {
 	projectNumber?: number;
 	url?: string;
 	draft?: boolean;
+	/** Status option name for project_status, e.g. "In Progress". */
+	status?: string;
 }
 
 /** State a tool reads: enough of the Harness to read the swarm document. */
@@ -188,7 +191,7 @@ export function createSwarmExtension(options: SwarmToolsOptions) {
 	const github = defineTool({
 		name: "github",
 		description:
-			"Work with GitHub through the `gh` CLI: list, read, create, comment on, close, and reopen issues; list, read, create, and squash-merge pull requests; add an issue to the shared GitHub Project. `repo` is `owner/name` and defaults to the calling project's repository. `pr_merge` is refused for a project whose config has merge: false.",
+			"Work with GitHub through the `gh` CLI: list, read, create, comment on, close, and reopen issues; list, read, create, and squash-merge pull requests; add an issue to the shared GitHub Project (`project_add`) and move its Status (`project_status`, e.g. Todo, In Progress, In Review, Done). `repo` is `owner/name` and defaults to the calling project's repository. `pr_merge` is refused for a project whose config has merge: false.",
 		parameters: obj({
 			action: str({ description: `One of: ${GITHUB_ACTIONS.join(", ")}.` }),
 			repo: opt(str({ description: "Repository as owner/name. Defaults to the calling project's repository." })),
@@ -202,7 +205,8 @@ export function createSwarmExtension(options: SwarmToolsOptions) {
 			limit: opt(int({ description: "Maximum rows for a list action (default 30)." })),
 			projectOwner: opt(str({ description: "Owner of the shared GitHub Project." })),
 			projectNumber: opt(int({ description: "Number of the shared GitHub Project." })),
-			url: opt(str({ description: "Issue or pull request URL for project_add." })),
+			url: opt(str({ description: "Issue or pull request URL for project_add or project_status." })),
+			status: opt(str({ description: "Status option to set with project_status, e.g. \"In Progress\" or \"In Review\"." })),
 			draft: opt(bool({ description: "Open the pull request as a draft." })),
 		}),
 		replay: "safe",
@@ -563,17 +567,93 @@ async function runGithub(
 		}
 		case "project_add": {
 			if (!args.url) throw new Error("project_add needs `url`.");
-			const number = args.projectNumber ?? caller?.projectNumber ?? config.github.projectNumber;
-			const owner = args.projectOwner ?? caller?.projectOwner ?? config.github.projectOwner;
-			if (number === undefined || !owner) throw new Error("project_add needs `projectOwner` and `projectNumber` (or `github.*` in config.yaml).");
+			const { owner, number } = projectTarget(args, caller, config);
 			await runCommand("gh", ["project", "item-add", String(number), "--owner", owner, "--url", args.url], { cwd });
 			return `Added ${args.url} to project ${owner}/${number}.`;
+		}
+		case "project_status": {
+			if (!args.url) throw new Error("project_status needs `url`.");
+			if (!args.status) throw new Error("project_status needs `status`.");
+			const { owner, number } = projectTarget(args, caller, config);
+			return await setProjectStatus(owner, number, args.url, args.status, cwd);
 		}
 		case "repo_view":
 			return asText(JSON.parse(await runCommand("gh", ["repo", "view", repo!, "--json", "nameWithOwner,defaultBranchRef,description,isPrivate"], { cwd })));
 		default:
 			throw new Error(`Unsupported action "${String(args.action)}".`);
 	}
+}
+
+/** The shared GitHub Project an action targets: explicit arguments, else the project, else config. */
+function projectTarget(
+	args: GithubArgs,
+	caller: ProjectRecord | undefined,
+	config: SwarmConfig,
+): { owner: string; number: number } {
+	const number = args.projectNumber ?? caller?.projectNumber ?? config.github.projectNumber;
+	const owner = args.projectOwner ?? caller?.projectOwner ?? config.github.projectOwner;
+	if (number === undefined || !owner) throw new Error("This action needs `projectOwner` and `projectNumber` (or `github.*` in config.yaml).");
+	return { owner, number };
+}
+
+/** Normalize an issue/PR URL for comparison: scheme, host, trailing slash, case. */
+function sameUrl(a: string, b: string): boolean {
+	const clean = (value: string): string => value.trim().replace(/\/$/, "").toLowerCase();
+	return clean(a) === clean(b);
+}
+
+/**
+ * Move an issue or pull request on the shared GitHub Project to a Status option. `gh project
+ * item-edit` wants four GraphQL ids, so this resolves them the way the gh docs describe: the
+ * project id from `project view`, the Status field and option ids from `field-list`, and the
+ * item id from `item-list` by the issue's URL.
+ */
+async function setProjectStatus(
+	owner: string,
+	number: number,
+	url: string,
+	status: string,
+	cwd: string | undefined,
+): Promise<string> {
+	const project = JSON.parse(await runCommand("gh", ["project", "view", String(number), "--owner", owner, "--format", "json"], { cwd })) as {
+		id?: string;
+	};
+	if (!project.id) throw new Error(`gh project view returned no project id for ${owner}/${number}.`);
+
+	const fields = JSON.parse(
+		await runCommand("gh", ["project", "field-list", String(number), "--owner", owner, "--format", "json", "--limit", "100"], { cwd }),
+	) as { fields?: { id?: string; name?: string; options?: { id?: string; name?: string }[] }[] };
+	const field = fields.fields?.find((candidate) => candidate.name?.toLowerCase() === "status");
+	if (!field?.id) throw new Error(`project ${owner}/${number} has no Status field.`);
+	const option = field.options?.find((candidate) => candidate.name?.toLowerCase() === status.toLowerCase());
+	if (!option?.id) {
+		const known = (field.options ?? []).map((candidate) => candidate.name).join(", ");
+		throw new Error(`project ${owner}/${number} has no Status "${status}" (available: ${known}).`);
+	}
+
+	const items = JSON.parse(
+		await runCommand("gh", ["project", "item-list", String(number), "--owner", owner, "--format", "json", "--limit", "1000"], { cwd }),
+	) as { items?: { id?: string; content?: { url?: string } }[] };
+	const item = items.items?.find((candidate) => candidate.content?.url !== undefined && sameUrl(candidate.content.url, url));
+	if (!item?.id) throw new Error(`${url} is not on project ${owner}/${number}; add it with project_add first.`);
+
+	await runCommand(
+		"gh",
+		[
+			"project",
+			"item-edit",
+			"--id",
+			item.id,
+			"--project-id",
+			project.id,
+			"--field-id",
+			field.id,
+			"--single-select-option-id",
+			option.id,
+		],
+		{ cwd },
+	);
+	return `Set ${url} to "${option.name}" on project ${owner}/${number}.`;
 }
 
 function requireNumber(args: GithubArgs, action: string): void {

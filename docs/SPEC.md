@@ -92,7 +92,18 @@ Supervisor (root conversation)
   `merge: false` — so the permission is enforced, not just described.
 - Work is tracked in GitHub Issues plus one shared GitHub Project, through the `gh` CLI
   (`github` tool: `issue_list`, `issue_view`, `issue_create`, `issue_comment`, `issue_close`,
-  `issue_reopen`, `pr_list`, `pr_view`, `pr_create`, `pr_merge`, `project_add`, `repo_view`).
+  `issue_reopen`, `pr_list`, `pr_view`, `pr_create`, `pr_merge`, `project_add`, `project_status`,
+  `repo_view`). `project_status` moves an item's Status field (`Todo`, `In Progress`,
+  `In Review`, `Done` — whatever the board's Status options are); `project_add` only adds an
+  item, which lands in `Todo`.
+- **The board's Status follows the work.** The scheduler sets `In Progress` when it starts an
+  issue, `In Review` when the pull request is open, and `Done` when it is merged and closed.
+  Nothing moves the board on its own — a task running is not a Status change.
+- **Parallelism is the default.** A project agent delegates through one code-mode script that
+  submits several `delegate` calls at once with `Promise.all`; the subagent conversations are
+  independent and run concurrently. `await tools.delegate(...)` one after another is sequential
+  and wrong when the work does not overlap. Investigation, implementation, and verification of
+  different issues run side by side — at least two subagents per project while there is work.
 - **After the first instruction the project agent runs on its own.** It picks the most valuable
   next change, briefs a subagent to do it in a Git worktree under a branch beside the project's
   checkout, checks the result and the pull request's state, merges it when green (if the project
