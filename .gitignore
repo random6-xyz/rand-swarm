@@ -3,3 +3,5 @@ data/
 config.yaml
 .env
 *.log
+/AGENTS.md
+docs/

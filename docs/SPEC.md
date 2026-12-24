@@ -77,6 +77,12 @@ Supervisor (root conversation)
 
 - Each project is an external repository the user already checked out: the swarm never clones,
   copies, or moves it, and never writes a project inside `rand-swarm/`.
+- **`merge` is the per-project merge permission.** `merge: true` (the default) lets the project's
+  agent merge its own pull requests into `baseBranch`; `merge: false` means the agent opens and
+  reviews the pull request and a human merges. The flag lives in `config.yaml`, is copied into the
+  project record at boot (and re-synced whenever the file changes), is shown to the agent in its
+  prompt section and `list_projects`, and `github`'s `pr_merge` refuses a project with
+  `merge: false` — so the permission is enforced, not just described.
 - Work is tracked in GitHub Issues plus one shared GitHub Project, through the `gh` CLI
   (`github` tool: `issue_list`, `issue_view`, `issue_create`, `issue_comment`, `issue_close`,
   `issue_reopen`, `pr_list`, `pr_view`, `pr_create`, `pr_merge`, `project_add`, `repo_view`).

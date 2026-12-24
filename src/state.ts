@@ -19,6 +19,8 @@ export type ProjectRecord = {
 	/** Working directory outside rand-swarm; never cloned into it. */
 	path: string;
 	baseBranch: string;
+	/** Whether the project's agent may merge pull requests into `baseBranch`. */
+	merge: boolean;
 	/** Shared GitHub Project number and owner, when the project is on the board. */
 	projectOwner?: string;
 	projectNumber?: number;

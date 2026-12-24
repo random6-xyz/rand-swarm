@@ -65,6 +65,12 @@ export function classify(reason: string, detail: string | undefined): "authentic
 	return "other";
 }
 
+/** Whether two project records carry the same config-owned fields. */
+function sameProject(a: ProjectRecord, b: ProjectRecord): boolean {
+	const fields = ["name", "repo", "path", "baseBranch", "merge", "projectOwner", "projectNumber", "channelId"] as const;
+	return fields.every((field) => a[field] === b[field]);
+}
+
 export class Swarm {
 	private readonly config: SwarmConfig;
 	private readonly log: (message: string) => void;
@@ -195,18 +201,31 @@ export class Swarm {
 		const state = await readState(this.harness, BACKGROUND_CONTEXT);
 		for (const project of config.projects) {
 			const existing = state.projects[project.id];
-			if (existing?.conversationId) continue;
-			await this.registerProject(project.id, {
+			const record: ProjectRecord = {
 				id: project.id,
 				name: project.name,
 				repo: project.repo,
 				path: project.path,
 				baseBranch: project.baseBranch,
+				merge: project.merge,
 				...(project.projectOwner ? { projectOwner: project.projectOwner } : {}),
 				...(project.projectNumber !== undefined ? { projectNumber: project.projectNumber } : {}),
 				...(project.channelId ? { channelId: project.channelId } : {}),
-				createdAt: new Date().toISOString(),
-			});
+				createdAt: existing?.createdAt ?? new Date().toISOString(),
+			};
+			if (!existing?.conversationId) {
+				await this.registerProject(project.id, record);
+				continue;
+			}
+			// config.yaml is the source of truth for everything but the conversation and when the
+			// project was first recorded, so editing the file changes an existing project too.
+			const synced: ProjectRecord = { ...record, conversationId: existing.conversationId };
+			if (!sameProject(existing, synced)) {
+				await this.harness.commit(async (tx) => {
+					(await stateIn(tx)).projects[project.id] = synced;
+				}, BACKGROUND_CONTEXT);
+				this.log(`project ${project.id} updated from config.yaml`);
+			}
 		}
 
 		// Adopt projects the state already knows but that config.yaml dropped: they keep working.
@@ -378,7 +397,12 @@ export class Swarm {
 		if (conversationId === SUPERVISOR_CONVERSATION) return "너는 이 스웜의 슈퍼바이저다.";
 		const state: SwarmState = (await this.harness.snapshot(SwarmStateDoc, BACKGROUND_CONTEXT)) ?? emptyState();
 		const project = projectOfConversation(state, conversationId);
-		if (project) return `너는 ${project.name} (${project.repo}) 프로젝트 에이전트다. 작업 디렉터리는 ${project.path}다.`;
+		if (project) {
+			const merge = project.merge === false
+				? "이 프로젝트는 머지 권한이 없다(merge: false). PR을 열고 검토와 보고까지만 하고, 머지는 사람이 한다."
+				: "이 프로젝트는 머지 권한이 있다. 검사가 초록이고 올바르면 PR을 머지한다.";
+			return `너는 ${project.name} (${project.repo}) 프로젝트 에이전트다. 작업 디렉터리는 ${project.path}다. ${merge}`;
+		}
 		return "너는 위임받은 작업 하나를 수행하는 서브에이전트다.";
 	}
 

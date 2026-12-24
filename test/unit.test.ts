@@ -59,6 +59,22 @@ test("config: a project path must exist", () => {
 	assert.throws(() => loadConfig(path), /does not exist/);
 });
 
+test("config: merge permission defaults to true and can be switched off", () => {
+	const dir = mkdtempSync(join(tmpdir(), "rand-swarm-test-"));
+	const path = configFile(
+		`${MINIMAL}projects:\n  - repo: a/one\n    path: ${dir}\n  - repo: a/two\n    path: ${dir}\n    merge: false\n`,
+	);
+	const config = loadConfig(path);
+	assert.equal(config.projects.find((project) => project.id === "one")?.merge, true);
+	assert.equal(config.projects.find((project) => project.id === "two")?.merge, false);
+});
+
+test("config: a non-boolean merge flag is rejected", () => {
+	const dir = mkdtempSync(join(tmpdir(), "rand-swarm-test-"));
+	const path = configFile(`${MINIMAL}projects:\n  - repo: a/one\n    path: ${dir}\n    merge: sometimes\n`);
+	assert.throws(() => loadConfig(path), /entry\.merge/);
+});
+
 test("config: duplicate project ids are rejected", () => {
 	const dir = mkdtempSync(join(tmpdir(), "rand-swarm-test-"));
 	const path = configFile(

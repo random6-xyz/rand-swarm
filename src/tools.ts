@@ -188,7 +188,7 @@ export function createSwarmExtension(options: SwarmToolsOptions) {
 	const github = defineTool({
 		name: "github",
 		description:
-			"Work with GitHub through the `gh` CLI: list, read, create, comment on, close, and reopen issues; list, read, create, and squash-merge pull requests; add an issue to the shared GitHub Project. `repo` is `owner/name` and defaults to the calling project's repository.",
+			"Work with GitHub through the `gh` CLI: list, read, create, comment on, close, and reopen issues; list, read, create, and squash-merge pull requests; add an issue to the shared GitHub Project. `repo` is `owner/name` and defaults to the calling project's repository. `pr_merge` is refused for a project whose config has merge: false.",
 		parameters: obj({
 			action: str({ description: `One of: ${GITHUB_ACTIONS.join(", ")}.` }),
 			repo: opt(str({ description: "Repository as owner/name. Defaults to the calling project's repository." })),
@@ -217,7 +217,7 @@ export function createSwarmExtension(options: SwarmToolsOptions) {
 			}
 			try {
 				const githubArgs = { ...args, action: args.action as GithubAction };
-				return { output: [{ type: "text" as const, text: await runGithub(githubArgs, repo, caller, config) }] };
+				return { output: [{ type: "text" as const, text: await runGithub(githubArgs, repo, caller, state, config) }] };
 			} catch (error) {
 				return failure((error as Error).message);
 			}
@@ -238,6 +238,7 @@ export function createSwarmExtension(options: SwarmToolsOptions) {
 				repo: project.repo,
 				path: project.path,
 				baseBranch: project.baseBranch,
+				merge: project.merge,
 				projectOwner: project.projectOwner,
 				projectNumber: project.projectNumber,
 				channelId: project.channelId,
@@ -257,6 +258,7 @@ export function createSwarmExtension(options: SwarmToolsOptions) {
 			id: opt(str({ description: "Short project id. Defaults to the repository name." })),
 			name: opt(str({ description: "Display name. Defaults to the id." })),
 			baseBranch: opt(str({ description: "Branch pull requests target (default main)." })),
+			merge: opt(bool({ description: "Whether this project's agent may merge pull requests (default true)." })),
 			projectOwner: opt(str({ description: "Owner of the shared GitHub Project." })),
 			projectNumber: opt(int({ description: "Number of the shared GitHub Project." })),
 			channelId: opt(str({ description: "Discord channel that talks to this project." })),
@@ -284,6 +286,7 @@ export function createSwarmExtension(options: SwarmToolsOptions) {
 						repo,
 						path,
 						baseBranch: args.baseBranch ?? "main",
+						merge: args.merge ?? true,
 						...(args.projectOwner ?? config.github.projectOwner
 							? { projectOwner: args.projectOwner ?? config.github.projectOwner }
 							: {}),
@@ -473,6 +476,7 @@ async function runGithub(
 	args: GithubArgs,
 	repo: string | undefined,
 	caller: ProjectRecord | undefined,
+	state: SwarmState | undefined,
 	config: SwarmConfig,
 ): Promise<string> {
 	const needsRepo = args.action !== "project_add";
@@ -546,10 +550,17 @@ async function runGithub(
 			if (args.draft) cliArgs.push("--draft");
 			return (await runCommand("gh", cliArgs, { cwd, input: args.body ?? "" })).trim();
 		}
-		case "pr_merge":
+		case "pr_merge": {
 			requireNumber(args, "pr_merge");
+			// Merge permission is a per-project flag; a project with merge: false gets its pull
+			// requests opened and reviewed, and a human merges them.
+			const target = state ? projectList(state).find((project) => project.repo.toLowerCase() === (repo ?? "").toLowerCase()) : undefined;
+			if (target && target.merge === false) {
+				throw new Error(`Merging is disabled for ${target.repo} (merge: false). Open the pull request and report; a human merges.`);
+			}
 			await runCommand("gh", ["pr", "merge", String(args.number), ...repoArgs, "--squash", "--delete-branch"], { cwd });
 			return `Merged pull request #${args.number}.`;
+		}
 		case "project_add": {
 			if (!args.url) throw new Error("project_add needs `url`.");
 			const number = args.projectNumber ?? caller?.projectNumber ?? config.github.projectNumber;

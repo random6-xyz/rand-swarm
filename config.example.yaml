@@ -54,5 +54,7 @@ projects:
     repo: your-github-user/example
     path: /home/you/src/example
     baseBranch: main
+    # May this project's agent merge its own pull requests? false leaves merging to a human.
+    merge: true
     projectNumber: 1
     channelId: "000000000000000000"

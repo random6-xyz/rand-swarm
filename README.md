@@ -90,6 +90,10 @@ Branch protection and CI are never bypassed; security problems are fixed and the
 breaking change is announced before it lands. A project may delegate one level down to a
 subagent, and no further.
 
+Merging is a per-project permission in `config.yaml`: `merge: true` (the default) lets the
+project's agent merge its own pull requests, `merge: false` leaves the merge to a human — the
+agent opens and reviews the pull request, and `github`'s `pr_merge` refuses to run.
+
 ## Develop
 
 ```bash

@@ -21,6 +21,8 @@ export interface ProjectConfig {
 	repo: string;
 	path: string;
 	baseBranch: string;
+	/** Whether the project's agent may merge pull requests into baseBranch. */
+	merge: boolean;
 	projectOwner?: string;
 	projectNumber?: number;
 	channelId?: string;
@@ -165,6 +167,7 @@ function projects(source: Mapping, baseDir: string, baseBranch: string): Project
 			repo,
 			path,
 			baseBranch: optional(scope, "entry.baseBranch") ?? baseBranch,
+			merge: boolean(scope, "entry.merge", true),
 			projectOwner: optional(scope, "entry.projectOwner"),
 			...(numberText !== undefined ? { projectNumber: Number(numberText) } : {}),
 			channelId: optional(scope, "entry.channelId"),
