@@ -67,7 +67,9 @@ The unit assumes `/opt/rand-swarm` and user `rand`; adjust both to where you clo
 
 - **Discord.** Write in the supervisor channel to instruct the supervisor; write in a
   project's channel to instruct that project directly. Only user ids listed in
-  `discord.allowedUserIds` are obeyed. Agents post fixed notices for merges, resolved issues,
+  `discord.allowedUserIds` are obeyed. A message steers the agent — it joins the work in
+  flight at the next tool round rather than waiting behind it — and the agent's answer is
+  posted back to that channel. Agents also post fixed notices for merges, resolved issues,
   exhausted backlogs, security fixes, breaking changes, and API failures.
 - **The supervisor** registers new projects when you ask, relays decisions between projects,
   and keeps every project moving. Add a project from the supervisor channel:
@@ -97,6 +99,7 @@ npm run probe          # end-to-end against the real model (needs a scratch conf
 npm run probe:shape    # what each kind of conversation is offered
 npm run probe:parallel # two projects working at once
 npm run probe:restart  # SIGKILL, restart, second copy refused
+npm run probe:discord  # a Discord message steers a busy run and its answer is posted back
 ```
 
 The probes take a scratch `config.yaml` as an argument and write to a throwaway `dataDir`:

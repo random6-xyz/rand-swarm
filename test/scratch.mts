@@ -25,6 +25,8 @@ export interface Scratch {
 export interface ScratchOptions {
 	/** Projects to write into config.yaml. Each gets a fresh git repository. */
 	projects?: string[];
+	/** Supervisor channel id to write under `discord`, so a probe can route messages. */
+	discordChannel?: string;
 	/** Keep the directory afterwards, printing it so the state can be inspected. */
 	keep?: boolean;
 }
@@ -63,7 +65,9 @@ export function scratch(options: ScratchOptions = {}): Scratch {
 			"  supervisor: { thinkingLevel: low }",
 			"  project: { thinkingLevel: low }",
 			"  subagent: { thinkingLevel: low }",
-			"discord: { enabled: false }",
+			options.discordChannel
+				? `discord: { enabled: false, supervisorChannelId: "${options.discordChannel}" }`
+				: "discord: { enabled: false }",
 			// The probes drive conversations themselves; the idle pulse would race them.
 			"runtime: { sweepIntervalMs: 0 }",
 			entries.length > 0 ? "projects:" : "projects: []",

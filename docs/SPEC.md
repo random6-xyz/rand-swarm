@@ -118,6 +118,14 @@ Supervisor (root conversation)
   a registered channel becomes input to that channel's conversation; a message in an
   unregistered channel is logged and dropped. Only user ids in `discord.allowedUserIds` are
   obeyed; empty means everyone.
+- **A person's message steers the agent.** When the conversation is busy, the message is
+  submitted with `whenBusy: "steer"`, so it joins the run in flight at the next tool round
+  instead of waiting behind it; when the conversation is idle it starts a run by itself. (Agent
+  to agent messages are follow-ups: `send_message` places them after the run answers.)
+- **The agent's answer is posted back to that channel.** The submission's answer is read from
+  the conversation and sent to Discord, once per answer however many steered messages shared
+  the run. If the run ends without an answer, a recoverable failure posts its `api_failure`
+  notice and resumes; any other ending is reported in one Korean line.
 - **Fixed notices**, posted by the swarm itself (one per conversation and kind per 5 minutes):
   `issue_resolved`, `pr_merged`, `issues_exhausted`, `security`, `breaking_change`,
   `api_failure`.

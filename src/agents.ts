@@ -19,7 +19,7 @@ import {
 	hook,
 	section,
 } from "@earendil-works/pi-durable";
-import type { Extension, Registry, RunEnd } from "@earendil-works/pi-durable";
+import type { Extension, Registry, RunEnd, Submission } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
@@ -37,11 +37,13 @@ import {
 	type ProjectRecord,
 	type SwarmState,
 } from "./state.ts";
-import { SUPERVISOR_CONVERSATION, createSwarmExtension, projectOfConversation } from "./tools.ts";
+import { SUPERVISOR_CONVERSATION, answerOf, createSwarmExtension, projectOfConversation } from "./tools.ts";
 
 export interface SwarmOptions {
 	config: SwarmConfig;
 	log?: (message: string) => void;
+	/** A client to use instead of building one from config (probers pass a fake). */
+	discord?: Discord;
 }
 
 /** Notification throttling: one notice per conversation and kind per window. */
@@ -69,13 +71,19 @@ export class Swarm {
 	private harness!: Harness;
 	private registry!: Registry;
 	private discord: Discord | undefined;
+	/** A client built here is connected and stopped here; an injected one is the caller's. */
+	private readonly ownsDiscord: boolean;
 	private readonly notices = new Map<string, number>();
+	/** The answer entry already posted to Discord for a conversation: several steers, one answer. */
+	private readonly lastReplies = new Map<number, number>();
 	private sweeper: ReturnType<typeof setInterval> | undefined;
 	private stopping = false;
 
 	constructor(options: SwarmOptions) {
 		this.config = options.config;
 		this.log = options.log ?? ((message) => console.log(`[swarm] ${message}`));
+		this.discord = options.discord;
+		this.ownsDiscord = options.discord === undefined;
 	}
 
 	/** The open Harness, for tools that need to read conversations. */
@@ -92,11 +100,11 @@ export class Swarm {
 
 		this.registry = createRegistry();
 
-		if (config.discord.enabled && config.discord.botToken) {
+		if (!this.discord && config.discord.enabled && config.discord.botToken) {
 			this.discord = new Discord({
 				botToken: config.discord.botToken,
 				allowedUserIds: config.discord.allowedUserIds,
-				onMessage: (message) => void this.routeDiscord(message.channel_id, message.content, message.id),
+				onMessage: (message) => void this.onDiscordMessage(message.channel_id, message.content, message.id),
 				log: this.log,
 			});
 		}
@@ -146,7 +154,7 @@ export class Swarm {
 		await this.bootstrap(models);
 		this.harness.resume();
 
-		if (this.discord) {
+		if (this.discord && this.ownsDiscord) {
 			try {
 				const me = await this.discord.me();
 				this.log(`discord bot ${me.username} ready`);
@@ -168,7 +176,7 @@ export class Swarm {
 		this.stopping = true;
 		if (this.sweeper) clearInterval(this.sweeper);
 		this.sweeper = undefined;
-		this.discord?.stop();
+		if (this.ownsDiscord) this.discord?.stop();
 		await this.harness.close(BACKGROUND_CONTEXT).catch(() => undefined);
 	}
 
@@ -229,25 +237,33 @@ export class Swarm {
 		}, BACKGROUND_CONTEXT);
 	}
 
-	/** Submit text to a conversation, waiting only until it is durably admitted. */
-	async say(conversationId: number, text: string, requestId?: string): Promise<boolean> {
+	/**
+	 * Submit text to a conversation, waiting only until it is durably admitted. `whenBusy` says
+	 * how a message meets work in flight: `steer` takes it into the current run at the next
+	 * tool round; `followUp` places it after the run answers.
+	 */
+	async say(
+		conversationId: number,
+		text: string,
+		requestId?: string,
+		whenBusy: "steer" | "followUp" = "followUp",
+	): Promise<Submission | undefined> {
 		const conversation = await this.harness.conversation(conversationId as never, BACKGROUND_CONTEXT);
-		if (!conversation) return false;
+		if (!conversation) return undefined;
 		try {
-			await conversation.submit(
+			return await conversation.submit(
 				{
 					type: "input",
 					content: text,
-					whenBusy: "followUp",
+					whenBusy,
 					onAbort: "keep",
 					...(requestId ? { requestId } : {}),
 				},
 				BACKGROUND_CONTEXT,
 			);
-			return true;
 		} catch (error) {
 			this.log(`could not deliver to conversation ${conversationId}: ${(error as Error).message}`);
-			return false;
+			return undefined;
 		}
 	}
 
@@ -258,7 +274,8 @@ export class Swarm {
 
 	// ---- Discord routing ----------------------------------------------------
 
-	private async routeDiscord(channelId: string, content: string, messageId: string): Promise<void> {
+	/** One incoming Discord message: route it to the channel's conversation and answer there. */
+	async onDiscordMessage(channelId: string, content: string, messageId: string): Promise<void> {
 		const state = await readState(this.harness, BACKGROUND_CONTEXT);
 		const text = content.trim();
 		if (!text) return;
@@ -270,7 +287,42 @@ export class Swarm {
 			return;
 		}
 		const label = project?.id ?? SUPERVISOR;
-		await this.say(target, text, `discord:${label}:${messageId}`);
+		// A person talking to the agent steers it: the message joins the run in flight at the
+		// next tool round instead of waiting behind it, and starts a run by itself when idle.
+		const submission = await this.say(target, text, `discord:${label}:${messageId}`, "steer");
+		if (submission) void this.replyToDiscord(channelId, target, submission);
+	}
+
+	/**
+	 * Post the agent's answer back to the Discord channel that asked. Several steered messages
+	 * in one run share its answer, so each answer is posted once per conversation.
+	 */
+	private async replyToDiscord(channelId: string, conversationId: number, submission: Submission): Promise<void> {
+		const settled = await submission.wait(BACKGROUND_CONTEXT).catch(() => undefined);
+		if (!this.discord || !settled) return;
+		if (settled.status === "done") {
+			if (settled.answer === undefined) return;
+			if (this.lastReplies.get(conversationId) === settled.answer) return;
+			this.lastReplies.set(conversationId, settled.answer);
+			const answer = await answerOf(this.harness, conversationId, settled.answer, BACKGROUND_CONTEXT).catch(() => "");
+			if (!answer) return;
+			try {
+				await this.discord.send(channelId, answer);
+			} catch (error) {
+				this.log(`discord: could not post the answer: ${(error as Error).message}`);
+			}
+			return;
+		}
+		// No answer: a recoverable failure posts its own notice and resumes by itself. Anything
+		// else (a turn limit, an abort) is said here, so the person is not left wondering.
+		const live = await this.harness.snapshot(LiveDoc, conversationId as never, BACKGROUND_CONTEXT).catch(() => undefined);
+		const reason = live?.runFailure?.reason;
+		if (reason !== undefined && RECOVERABLE.has(reason)) return;
+		try {
+			await this.discord.send(channelId, `응답 없이 실행이 끝났습니다${reason ? ` (${reason})` : ""}.`);
+		} catch (error) {
+			this.log(`discord: could not post the failure note: ${(error as Error).message}`);
+		}
 	}
 
 	// ---- autonomous continuation -------------------------------------------

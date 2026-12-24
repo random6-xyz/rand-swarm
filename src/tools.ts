@@ -434,7 +434,7 @@ export function createSwarmExtension(options: SwarmToolsOptions) {
 }
 
 /** Text of the assistant entry an answered submission pointed at. */
-async function answerOf(
+export async function answerOf(
 	harness: Harness,
 	conversationId: number,
 	entryId: number,
