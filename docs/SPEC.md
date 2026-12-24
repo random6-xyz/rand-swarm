@@ -59,8 +59,15 @@ Supervisor (root conversation)
 - **A project agent is an ownerless conversation** with its own working directory, the project
   model, and `prompts/project.md`. Every project runs the same implementation; only the
   directory, the repository, and the base branch differ.
+- **A project agent is a scheduler, not an implementer.** It triages issues, reads the repository
+  (`read`), delegates the work, reviews the result, and merges when allowed. It is **forbidden to
+  implement anything itself**, and that is enforced, not just asked: the project conversation's
+  tool filter removes `write`, `edit`, and `bash`, so the only way it can change a repository is
+  through a subagent.
 - **A subagent is a task-owned conversation** created by the `delegate` tool. It inherits the
-  caller's working directory and loses the `delegate` tool, so **delegation is one level deep**.
+  caller's working directory, gets the implementation tools back (`read`, `write`, `edit`,
+  `bash`), and loses the `delegate` tool, so **delegation is one level deep**. The subagent is
+  what makes the branch and worktree, implements, tests, pushes, and opens the pull request.
 - **Conversations with nowhere to join.** Every conversation the swarm needs is created in a
   commit, with its configuration in that same commit, so a crash between creating a
   conversation and configuring it is impossible.
@@ -87,8 +94,9 @@ Supervisor (root conversation)
   (`github` tool: `issue_list`, `issue_view`, `issue_create`, `issue_comment`, `issue_close`,
   `issue_reopen`, `pr_list`, `pr_view`, `pr_create`, `pr_merge`, `project_add`, `repo_view`).
 - **After the first instruction the project agent runs on its own.** It picks the most valuable
-  next change, works in a Git worktree under a branch beside the project's checkout, tests,
-  pushes, opens a pull request, merges it when green, and closes the issue.
+  next change, briefs a subagent to do it in a Git worktree under a branch beside the project's
+  checkout, checks the result and the pull request's state, merges it when green (if the project
+  allows merging), and closes the issue.
 - **When the issue list is empty** the agent re-analyses the project and files what is genuinely
   worth doing — real gaps, real bugs, real debt. Never issue spam. The idle pulse in
   `Swarm.sweep()` exists to make sure an agent that ran out of work is asked again.
