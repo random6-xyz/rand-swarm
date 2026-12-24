@@ -1,0 +1,126 @@
+# rand-swarm
+
+An autonomous software swarm: one supervisor agent plus one agent per project, all in a single
+Node.js process on [Pi Durable](https://docs.earendil.com/pi/latest/durable), driven from Discord
+and working through GitHub.
+
+Each project agent owns an external repository, picks its own next piece of work, implements it
+in a Git worktree, and lands it as a pull request — issue to merge, without being asked again.
+The supervisor watches the portfolio, decides what a project cannot decide alone, and tells a
+human what they need to know.
+
+- Design and contract: [docs/SPEC.md](docs/SPEC.md)
+- Requirements: Node.js 22.19+, `gh` authenticated, a Discord bot token
+
+## Install
+
+```bash
+git clone <this repo> rand-swarm
+cd rand-swarm
+npm install
+
+cp config.example.yaml config.yaml
+$EDITOR config.yaml          # projects, channels, the shared GitHub Project
+
+cp .env.example .env         # or export these yourself
+$EDITOR .env                 # DISCORD_BOT_TOKEN
+```
+
+`config.yaml` and `.env` are git-ignored. Models and their credentials are **not** in this
+repository: the swarm reads `~/.pi/agent/models.json` and `~/.pi/agent/auth.json`, the same files
+the local Pi installation uses. Point `agentDir` elsewhere if they live somewhere else.
+
+## Run
+
+```bash
+./swarm.sh start      # background, logs to data/swarm.log
+./swarm.sh status
+./swarm.sh logs 200
+./swarm.sh restart
+./swarm.sh stop
+```
+
+Only one process may hold the database: `start` refuses a second copy, and `src/lock.ts` enforces
+the same rule when the entry point is run directly. A restart resumes whatever was in flight.
+
+For a server, let systemd own the process (it runs `swarm.sh run`, which stays in the
+foreground — no pid file, no detaching):
+
+```bash
+sudo cp deploy/rand-swarm.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now rand-swarm
+```
+
+The unit assumes `/opt/rand-swarm` and user `rand`; adjust both to where you cloned it.
+
+## Talk to it
+
+- **Discord.** Write in the supervisor channel to instruct the supervisor; write in a
+  project's channel to instruct that project directly. Only user ids listed in
+  `discord.allowedUserIds` are obeyed. Agents post fixed notices for merges, resolved issues,
+  exhausted backlogs, security fixes, breaking changes, and API failures.
+- **The supervisor** registers new projects when you ask, relays decisions between projects,
+  and keeps every project moving. Add a project from the supervisor channel:
+
+  > Register /home/me/src/thing as owner/thing on the main branch and keep it green.
+
+  The directory must already exist; the swarm never clones anything.
+
+## What an agent does
+
+1. Reads the open issues and pull requests (GitHub) and the repository (coding tools).
+2. Picks the most valuable next change and implements it in a worktree on its own branch.
+3. Tests it, pushes, opens a pull request, and merges once the checks pass.
+4. Closes the issue with what landed, and tells the supervisor.
+5. When no issues remain, re-analyses the repository and files what is worth doing.
+
+Branch protection and CI are never bypassed; security problems are fixed and then reported; a
+breaking change is announced before it lands. A project may delegate one level down to a
+subagent, and no further.
+
+## Develop
+
+```bash
+npm run typecheck      # tsc --noEmit
+npm test               # unit tests: config, Discord client, lock, classification
+npm run probe          # end-to-end against the real model (needs a scratch config)
+npm run probe:shape    # what each kind of conversation is offered
+npm run probe:parallel # two projects working at once
+npm run probe:restart  # SIGKILL, restart, second copy refused
+```
+
+The probes take a scratch `config.yaml` as an argument and write to a throwaway `dataDir`:
+
+```bash
+mkdir -p /tmp/sw && cat > /tmp/sw/config.yaml <<'YAML'
+dataDir: /tmp/sw/data
+agents:
+  defaults: { provider: openkodo, model: deepseek-v4.1-flash-1214 }
+  supervisor: { thinkingLevel: low }
+  project: { thinkingLevel: low }
+  subagent: { thinkingLevel: low }
+discord: { enabled: false }
+runtime: { sweepIntervalMs: 0 }
+projects: []
+YAML
+node test/probe.mts /tmp/sw/config.yaml
+```
+
+## Layout
+
+```text
+src/main.ts       entry point: config, lock, signals
+src/agents.ts     Harness wiring, project bootstrap, idle sweep, API-failure notices
+src/codemode.ts   the one tool the model is offered
+src/config.ts     config.yaml loading and validation
+src/discord.ts    gateway + REST client
+src/lock.ts       one writer per database
+src/models.ts     ~/.pi/agent models and credentials
+src/provision.ts  how project and subagent conversations are configured
+src/state.ts      the project registry document
+src/tools.ts      the swarm tool namespace
+prompts/          supervisor, project, subagent instructions
+```
+
+KiSS: no build step, no framework, no dashboard.

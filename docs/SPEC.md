@@ -1,0 +1,185 @@
+# rand-swarm — specification
+
+An autonomous software swarm: one supervisor agent and one agent per project, all running in a
+single Node.js process on Pi Durable, coordinated through Discord and GitHub.
+
+This document is the contract the implementation is held to. Where the code and this document
+disagree, one of them is a bug.
+
+## Principles
+
+- KISS. Maximum autonomy, maximum parallelism. Prefer the agent's judgement over a fixed
+  workflow, and prefer a Pi Durable built-in over code of our own.
+- One process, one Harness, one SQLite database. Everything durable is durable because the
+  Harness committed it, not because we wrote a status file.
+- No abstraction without a second caller. No dependency that the platform already provides.
+
+## Environment
+
+- Debian server, Node.js 22.19+ (Node 26 is what it runs on), TypeScript executed directly by
+  Node's type stripping — there is no build step and no output directory.
+- Pi Durable 1.11.0, `@earendil-works/pi-codemode` 1.11.0, Node's built-in `node:sqlite`.
+- Models: OpenKodo / DeepSeek 4.1, resolved through the existing `~/.pi/agent/models.json` and
+  `~/.pi/agent/auth.json`. Nothing about model credentials lives in this repository.
+- The Discord bot is our own client (`src/discord.ts`), derived from the `pi-discord-bridge`
+  extension that already runs on this machine.
+
+## Architecture
+
+```text
+Supervisor (root conversation)
+├── Project agent A → subagents
+├── Project agent B → subagents
+├── Project agent C → subagents
+└── Project agent D → subagents
+```
+
+- **One process.** `src/main.ts` opens the Harness on `data/state.sqlite` and stays up. Every
+  conversation — supervisor, project, subagent — runs in that process, so four projects work at
+  the same time rather than in turn.
+- **The supervisor is the root conversation** (`ROOT_CONVERSATION_ID`). One per database.
+- **A project agent is an ownerless conversation** with its own working directory, the project
+  model, and `prompts/project.md`. Every project runs the same implementation; only the
+  directory, the repository, and the base branch differ.
+- **A subagent is a task-owned conversation** created by the `delegate` tool. It inherits the
+  caller's working directory and loses the `delegate` tool, so **delegation is one level deep**.
+- **Conversations with nowhere to join.** Every conversation the swarm needs is created in a
+  commit, with its configuration in that same commit, so a crash between creating a
+  conversation and configuring it is impossible.
+- **All agents are code mode only.** The model is offered exactly one tool, `codemode`, and
+  reaches the coding tools (`read`, `write`, `edit`, `bash`) and the swarm tools
+  (`github`, `list_projects`, `add_project`, `send_message`, `notify`, `delegate`) from inside
+  a script as `await tools.<name>(args)`.
+- **Projects never talk to each other.** A project may only address `supervisor`; the
+  supervisor may address any project. Everything crosses through the supervisor.
+- **Projects are added, never removed.** The supervisor creates projects with `add_project`
+  and gives them their first brief in the same commit. There is no delete path.
+
+## Projects and work
+
+- Each project is an external repository the user already checked out: the swarm never clones,
+  copies, or moves it, and never writes a project inside `rand-swarm/`.
+- Work is tracked in GitHub Issues plus one shared GitHub Project, through the `gh` CLI
+  (`github` tool: `issue_list`, `issue_view`, `issue_create`, `issue_comment`, `issue_close`,
+  `issue_reopen`, `pr_list`, `pr_view`, `pr_create`, `pr_merge`, `project_add`, `repo_view`).
+- **After the first instruction the project agent runs on its own.** It picks the most valuable
+  next change, works in a Git worktree under a branch beside the project's checkout, tests,
+  pushes, opens a pull request, merges it when green, and closes the issue.
+- **When the issue list is empty** the agent re-analyses the project and files what is genuinely
+  worth doing — real gaps, real bugs, real debt. Never issue spam. The idle pulse in
+  `Swarm.sweep()` exists to make sure an agent that ran out of work is asked again.
+- **Branch protection and CI are never bypassed.** A red check means the change is not done; no
+  force push, no merge on red.
+- A **security problem** is fixed first and reported after (`notify` with `kind: "security"`,
+  plus a message to the supervisor).
+- A **breaking change** is announced in Discord before it lands; then the project decides and
+  proceeds.
+
+## Failure handling
+
+- One model request: Pi Durable's built-in retry — 5 attempts, 240 s idle timeout, exponential
+  backoff from 2 s. Configured under `runtime` in `config.yaml`.
+- When a run ends without an answer for a reason the swarm can act on (`model_error`,
+  `no_model`, `interrupted`, `restart_limit`), it posts an `api_failure` notice to the
+  conversation's Discord channel and **resumes the conversation after 5 minutes**, once it is
+  idle. Restores are deduplicated by request id, so a resume never duplicates work.
+- **Authentication and quota failures are classified apart** (`classify()` in `src/agents.ts`).
+  A quota problem is waited out; an authentication problem is reported and **not** retried,
+  because a human has to fix it.
+- **No circuit breaker, no gateway, no provider fallback.** Pi Durable's retry plus the resume
+  above is the whole policy.
+- A **second process is refused**: `data/swarm.lock` holds the owner's pid, and a live owner
+  means the newcomer exits with status 3. A stale lock (owner gone) is taken over, so a crash
+  never leaves a swarm that cannot start.
+- **A restart recovers the state**, because the Harness finds unfinished work in SQLite and
+  resumes it. `test/restart.mts` checks exactly this with a SIGKILL.
+
+## Discord
+
+- One bot (`DISCORD_BOT_TOKEN`), one supervisor channel, one channel per project. A message in
+  a registered channel becomes input to that channel's conversation; a message in an
+  unregistered channel is logged and dropped. Only user ids in `discord.allowedUserIds` are
+  obeyed; empty means everyone.
+- **Fixed notices**, posted by the swarm itself (one per conversation and kind per 5 minutes):
+  `issue_resolved`, `pr_merged`, `issues_exhausted`, `security`, `breaking_change`,
+  `api_failure`.
+- **Autonomous notices**: any agent may post anything else with `notify` (no `kind`).
+- Agent messages are not posted to Discord: `send_message` is a delivery into the recipient's
+  conversation, and the recipient decides what a human needs to know.
+
+## Process management
+
+systemd runs `swarm.sh start`; `swarm.sh` is the only entry point a human uses.
+
+```bash
+./swarm.sh start
+./swarm.sh stop
+./swarm.sh restart
+./swarm.sh status
+./swarm.sh logs [lines]
+```
+
+- `start` refuses to run a second copy (pid file, plus the lock inside `src/lock.ts`).
+- `stop` sends SIGTERM and waits up to 60 s for the Harness to close, so no commit is cut in
+  half; then it resorts to SIGKILL.
+- `restart` is stop then start; the Harness resumes the work that was in flight.
+- Logs go to `data/swarm.log`.
+
+## File layout
+
+```text
+rand-swarm/
+├── package.json
+├── config.example.yaml        # copy to config.yaml and edit
+├── swarm.sh                   # start | stop | restart | status | logs
+├── docs/SPEC.md               # this document
+├── deploy/rand-swarm.service  # systemd unit
+├── src/
+│   ├── main.ts                # entry point, signals, single-writer lock
+│   ├── agents.ts              # Harness wiring, bootstrap, sweep, notices
+│   ├── codemode.ts            # code mode only: the one tool the model is offered
+│   ├── config.ts              # config.yaml loading and validation
+│   ├── discord.ts             # gateway + REST client, notices
+│   ├── lock.ts                # one writer per database
+│   ├── models.ts              # ~/.pi/agent models and credentials
+│   ├── provision.ts           # how a project and a subagent conversation is configured
+│   ├── state.ts               # the project registry document
+│   └── tools.ts               # the swarm tool namespace
+├── prompts/
+│   ├── supervisor.md
+│   ├── project.md
+│   └── subagent.md
+├── test/
+│   ├── unit.test.ts           # pure parts, `npm test`
+│   ├── discord.test.ts        # fake gateway and REST, `npm test`
+│   ├── probe.mts              # end-to-end against the real model
+│   ├── shape.mts              # what each conversation is actually offered
+│   ├── parallel.mts           # two projects running at once
+│   └── restart.mts            # SIGKILL, restart, second copy refused
+└── data/
+    ├── state.sqlite           # every conversation, task, entry, usage record
+    └── swarm.lock
+```
+
+## What has to be verified
+
+Checked by hand after any change, because each one needs a real model or a real kill:
+
+- **Parallel execution** — `npm run probe:parallel`: both projects start before either finishes.
+- **Project registration** — `npm run probe`: `add_project` creates the conversation, records
+  it, and delivers the first brief in the same commit.
+- **Automatic merge** — a project opens a pull request and merges it after its checks pass.
+- **Discord notices** — a failed run posts `api_failure` once per window, and a project's
+  `notify` reaches its own channel.
+- **Failure recovery** — `npm run probe:restart`: a second copy is refused, a SIGKILLed swarm
+  comes back on the same state.
+- **Code mode only** — `npm run probe:shape`: every conversation offers `codemode` and nothing
+  else, and a subagent has no `delegate`.
+
+## Non-goals
+
+No dashboard, no scheduler service, no message queue, no second database, no plugin system, no
+per-project implementation forks. The swarm is a supervisor, some project agents, Discord,
+GitHub, and Pi Durable.
+
+**Keep it simple.**

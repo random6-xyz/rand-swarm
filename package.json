@@ -1,0 +1,30 @@
+{
+  "name": "rand-swarm",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Supervisor + project agents on Pi Durable, driven from Discord and GitHub.",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/main.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "probe": "node test/probe.mts",
+    "probe:shape": "node test/shape.mts",
+    "probe:parallel": "node test/parallel.mts",
+    "probe:restart": "node test/restart.mts"
+  },
+  "dependencies": {
+    "@earendil-works/pi-codemode": "1.11.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@earendil-works/pi-durable": "1.11.0",
+    "@earendil-works/pi-schema": "1.11.0",
+    "yaml": "2.9.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,0 +1,20 @@
+[Unit]
+Description=rand-swarm — autonomous project swarm on Pi Durable
+Documentation=file:///opt/rand-swarm/docs/SPEC.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rand
+WorkingDirectory=/opt/rand-swarm
+# swarm.sh run stays in the foreground, so systemd owns the process and its restart policy.
+ExecStart=/opt/rand-swarm/swarm.sh run
+Restart=on-failure
+RestartSec=10
+# Shutdown waits for the Harness to close, so no commit is cut in half.
+KillSignal=SIGTERM
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,58 @@
+# rand-swarm configuration. Copy to config.yaml and edit.
+# Secrets come from the environment: DISCORD_BOT_TOKEN, and GH_TOKEN for `gh` when the
+# machine's own `gh auth` is not what you want the swarm to use.
+
+# Where state.sqlite lives. Relative paths are resolved against this file's directory.
+dataDir: data
+
+# Pi agent directory holding models.json and auth.json. Defaults to $PI_CODING_AGENT_DIR,
+# then ~/.pi/agent.
+# agentDir: /home/you/.pi/agent
+
+agents:
+  defaults:
+    provider: openkodo
+    model: deepseek-v4.1-flash-1214
+  supervisor:
+    thinkingLevel: high
+  project:
+    thinkingLevel: high
+    # maxTurns: 400
+  subagent:
+    thinkingLevel: medium
+    # maxTurns: 120
+
+github:
+  # The one shared GitHub Project every project registers work in.
+  projectOwner: your-github-user
+  projectNumber: 1
+
+discord:
+  enabled: true
+  supervisorChannelId: "000000000000000000"
+  allowedUserIds:
+    - "000000000000000000"
+
+runtime:
+  # One model request: retries and idle timeout, both Pi Durable's built-in policy.
+  modelRetries: 5
+  modelTimeoutMs: 240000
+  retryBaseDelayMs: 2000
+  # Wait after a run fails before resuming it.
+  failureBackoffMs: 300000
+  # Idle pulse that hands each project its mail and continues its work. 0 disables it.
+  sweepIntervalMs: 900000
+
+git:
+  baseBranch: main
+
+# Projects. Each path is an existing checkout outside rand-swarm; the swarm never clones or
+# moves it. The supervisor can also register projects at runtime with add_project.
+projects:
+  - id: example
+    name: Example
+    repo: your-github-user/example
+    path: /home/you/src/example
+    baseBranch: main
+    projectNumber: 1
+    channelId: "000000000000000000"
