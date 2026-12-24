@@ -11,6 +11,7 @@ import { classify } from "../src/agents.ts";
 import { ConfigError, loadConfig, loadDotEnv } from "../src/config.ts";
 import { createModels } from "../src/models.ts";
 import { formatNotice, splitMessage } from "../src/discord.ts";
+import { formatAgents, type AgentReport } from "../src/list-agents.ts";
 import { acquireLock } from "../src/lock.ts";
 
 /** Write a config file to a scratch directory and return its path. */
@@ -129,6 +130,47 @@ test("models: a missing provider key fails at boot and names the variable", asyn
 	} finally {
 		if (previous !== undefined) process.env.OPENKODO_API_KEY = previous;
 	}
+});
+
+test("agents list: rows carry kind, state, turns, queue and merge permission", () => {
+	const project = {
+		id: "star",
+		name: "star",
+		repo: "owner/star",
+		path: "/srv/star",
+		baseBranch: "main",
+		merge: false,
+		createdAt: "2026-01-01T00:00:00.000Z",
+	};
+	const report: AgentReport = {
+		pid: 123,
+		database: "/tmp/state.sqlite",
+		finishedSubagents: 4,
+		rows: [
+			{ kind: "supervisor", label: "supervisor", conversationId: 1, busy: true, turns: 3, queued: 0, placed: 0 },
+			{ kind: "project", label: "star", conversationId: 8, project, busy: false, queued: 2, placed: 0 },
+			{
+				kind: "subagent",
+				label: "subagent",
+				conversationId: 50,
+				project,
+				parentConversationId: 8,
+				taskId: 49,
+				busy: true,
+				turns: 1,
+				queued: 0,
+				placed: 0,
+			},
+		],
+	};
+	const text = formatAgents(report);
+	assert.match(text, /running \(pid 123\)/);
+	assert.match(text, /1 supervisor, 1 project\(s\), 1 active subagent\(s\) \(2 busy\)/);
+	assert.match(text, /supervisor\s+1\s+busy\s+3/);
+	assert.match(text, /project star\s+8\s+idle\s+-\s+2/);
+	assert.match(text, /merge=off/);
+	assert.match(text, /subagent\s+50\s+busy\s+1/);
+	assert.match(text, /4 finished subagent conversation\(s\)/);
 });
 
 test("lock: one holder at a time, and a stale lock is taken over", () => {

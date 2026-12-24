@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Single management entry point for rand-swarm.
 #
-#   ./swarm.sh start | stop | restart | status | logs | run
+#   ./swarm.sh start | stop | restart | status | logs [lines] | agents | run
 #
 # `run` stays in the foreground and writes no pid file: that is what systemd starts, so systemd
 # owns the process, its restart policy, and the stop signal.
@@ -100,6 +100,16 @@ logs() {
   tail -n "${1:-80}" "$LOG_FILE"
 }
 
+# The current agents: the supervisor, each project, and every active subagent, with what each
+# one is doing. Reads the database without starting a Harness, so it works while the swarm runs.
+agents() {
+  if [[ ! -f "$HERE/config.yaml" ]]; then
+    echo "rand-swarm: no config.yaml; copy config.example.yaml to config.yaml first" >&2
+    return 1
+  fi
+  "$NODE_BIN" "$HERE/src/list-agents.ts" "$HERE/config.yaml"
+}
+
 case "${1:-}" in
   start) start ;;
   stop) stop ;;
@@ -107,8 +117,9 @@ case "${1:-}" in
   run) run ;;
   status) status ;;
   logs) logs "${2:-80}" ;;
+  agents) agents ;;
   *)
-    echo "usage: $0 {start|stop|restart|status|logs [lines]|run}" >&2
+    echo "usage: $0 {start|stop|restart|status|logs [lines]|agents|run}" >&2
     exit 2
     ;;
 esac

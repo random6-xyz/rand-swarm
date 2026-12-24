@@ -44,6 +44,7 @@ because they are what the agents read.
 ```bash
 ./swarm.sh start      # background, logs to data/swarm.log
 ./swarm.sh status
+./swarm.sh agents     # the current agents: supervisor, projects, active subagents
 ./swarm.sh logs 200
 ./swarm.sh restart
 ./swarm.sh stop
@@ -139,6 +140,7 @@ src/agents.ts     Harness wiring, project bootstrap, idle sweep, API-failure not
 src/codemode.ts   the one tool the model is offered
 src/config.ts     config.yaml loading and validation
 src/discord.ts    gateway + REST client
+src/list-agents.ts `swarm.sh agents`
 src/lock.ts       one writer per database
 src/models.ts     models.json providers and their keys from .env
 src/provision.ts  how project and subagent conversations are configured

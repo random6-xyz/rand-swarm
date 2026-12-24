@@ -168,6 +168,7 @@ systemd runs `swarm.sh start`; `swarm.sh` is the only entry point a human uses.
 ./swarm.sh restart
 ./swarm.sh status
 ./swarm.sh logs [lines]
+./swarm.sh agents
 ```
 
 - `start` refuses to run a second copy (pid file, plus the lock inside `src/lock.ts`).
@@ -175,6 +176,11 @@ systemd runs `swarm.sh start`; `swarm.sh` is the only entry point a human uses.
   half; then it resorts to SIGKILL.
 - `restart` is stop then start; the Harness resumes the work that was in flight.
 - Logs go to `data/swarm.log`.
+- `agents` prints the current agents — the supervisor, each project (with repo, merge flag and
+  directory), and every active subagent under the project that delegated it — with each one's
+  state (busy/idle), turns, queued input, and last failure. It reads the database through the
+  storage layer's read calls, so it works while the swarm is running and never starts a second
+  writer.
 
 ## File layout
 
@@ -192,6 +198,7 @@ rand-swarm/
 │   ├── codemode.ts            # code mode only: the one tool the model is offered
 │   ├── config.ts              # config.yaml loading and validation
 │   ├── discord.ts             # gateway + REST client, notices
+│   ├── list-agents.ts         # `swarm.sh agents`: the current agents and what they do
 │   ├── lock.ts                # one writer per database
 │   ├── models.ts              # models.json providers, keys from .env, no stored credentials
 │   ├── provision.ts           # how a project and a subagent conversation is configured
