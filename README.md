@@ -94,7 +94,11 @@ subagent. The subagent is the one that edits code.
    When it finishes, its answer arrives back in the project conversation as a follow-up message.
 4. The project agent checks the result and the PR state, moves the board's Status (`project_status`),
    merges once the checks pass (when the project allows merging), closes the issue with what
-   landed, and tells the supervisor.
+   landed, and tells the supervisor. Board Status is enforced by the tools: `delegate({ issue })`
+   adds the issue to the board and sets `In Progress` before the subagent starts (failing the
+   `delegate` if `board.enforce` is true and the board update fails), while `pr_create` sets
+   `In Review` and `pr_merge`/`issue_close` set `Done` for linked issues (`Closes #N` in the PR
+   body, or an explicit `issue`).
 5. When no issues remain, it has a subagent analyse the repository and files what is worth doing.
 
 Branch protection and CI are never bypassed; security problems are fixed and then reported; a

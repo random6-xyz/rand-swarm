@@ -119,9 +119,18 @@ Supervisor (root conversation)
   `repo_view`). `project_status` moves an item's Status field (`Todo`, `In Progress`,
   `In Review`, `Done` — whatever the board's Status options are); `project_add` only adds an
   item, which lands in `Todo`.
-- **The board's Status follows the work.** The scheduler sets `In Progress` when it starts an
-  issue, `In Review` when the pull request is open, and `Done` when it is merged and closed.
-  Nothing moves the board on its own — a task running is not a Status change.
+- **The board's Status follows the work, enforced by code.** A project's
+  `delegate({ title, task, issue })` puts the issue on the board if it is not there yet and moves
+  it to `In Progress` before the subagent starts; the title convention `issue #N` infers the
+  issue when `issue` is omitted. `board.enforce` (default `true`) makes a failed transition fail
+  the `delegate` call instead of starting the work with a stale board; `board.statuses` names the
+  board's `inProgress`/`inReview`/`done` options (default `In Progress`/`In Review`/`Done`).
+  `pr_create` moves issues linked by `Closes #N` in the PR body (or an explicit `issue`) to
+  `In Review`, and `pr_merge`/`issue_close` move linked issues to `Done`, adding them to the
+  board when missing. Transitions never undo the GitHub action: a board failure on `pr_create`,
+  `pr_merge`, or `issue_close` is returned as a `board warning` in the tool result. The project
+  agent may still call `project_status` to correct any item by hand. A subagent resolves its
+  project through its `swarm.subagent` document, so its `pr_create` moves the right board.
 - **Parallelism is the default.** A project agent delegates through one code-mode script that
   submits several `delegate` calls at once with `Promise.all`; each returns immediately, the
   project answers and goes idle, and the subagent conversations run concurrently in the

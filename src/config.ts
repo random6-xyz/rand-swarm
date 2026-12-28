@@ -35,6 +35,17 @@ export interface CompactionConfig {
 	models: Record<string, ModelCompactionConfig>;
 }
 
+export interface BoardConfig {
+	/** Whether a failed board status update blocks the action that required it (delegate). */
+	enforce: boolean;
+	/** Status option names on the board, matched case-insensitively to the project's Status field. */
+	statuses: {
+		inProgress: string;
+		inReview: string;
+		done: string;
+	};
+}
+
 export interface ProjectConfig {
 	id: string;
 	name: string;
@@ -62,6 +73,8 @@ export interface SwarmConfig {
 		projectOwner?: string;
 		projectNumber?: number;
 	};
+	/** Shared GitHub Project Status automation: enforcement and option names. */
+	board: BoardConfig;
 	discord: {
 		enabled: boolean;
 		botToken?: string;
@@ -228,6 +241,28 @@ function compaction(source: Mapping): CompactionConfig {
 	return result;
 }
 
+function board(source: Mapping): BoardConfig {
+	const statuses = { inProgress: "In Progress", inReview: "In Review", done: "Done" };
+	const raw = source.board;
+	if (raw === undefined || raw === null) return { enforce: true, statuses };
+	if (!isMapping(raw)) fail(`config: "board" must be a mapping`);
+	const enforce = boolean({ board: raw }, "board.enforce", true);
+	const rawStatuses = raw.statuses;
+	if (rawStatuses !== undefined && rawStatuses !== null) {
+		if (!isMapping(rawStatuses)) fail(`config: "board.statuses" must be a mapping`);
+		for (const key of Object.keys(rawStatuses)) {
+			if (key !== "inProgress" && key !== "inReview" && key !== "done") {
+				fail(`config: "board.statuses.${key}" is not a setting (use inProgress, inReview or done)`);
+			}
+		}
+		const scope: Mapping = { board: { statuses: rawStatuses } };
+		statuses.inProgress = optional(scope, "board.statuses.inProgress") ?? statuses.inProgress;
+		statuses.inReview = optional(scope, "board.statuses.inReview") ?? statuses.inReview;
+		statuses.done = optional(scope, "board.statuses.done") ?? statuses.done;
+	}
+	return { enforce, statuses };
+}
+
 function projects(source: Mapping, baseDir: string, baseBranch: string): ProjectConfig[] {
 	const raw = source.projects;
 	if (raw === undefined || raw === null) return [];
@@ -337,6 +372,7 @@ export function loadConfig(explicit?: string): SwarmConfig {
 			projectOwner: optional(parsed, "github.projectOwner"),
 			...(projectNumber !== undefined ? { projectNumber: Number(projectNumber) } : {}),
 		},
+		board: board(parsed),
 		discord: {
 			enabled: boolean(parsed, "discord.enabled", false),
 			botToken: process.env.DISCORD_BOT_TOKEN?.trim() || optional(parsed, "discord.botToken"),

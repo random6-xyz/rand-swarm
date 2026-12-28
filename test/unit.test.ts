@@ -15,7 +15,7 @@ import { createModels, limitModels } from "../src/models.ts";
 import { formatNotice, splitMessage } from "../src/discord.ts";
 import { entryTimestamp, formatAgents, formatAge, formatTokens, rowLabel, truncate, type AgentReport } from "../src/list-agents.ts";
 import { renderMonitor } from "../src/monitor.ts";
-import { TITLE_MAX, deriveTitle, normalizeTitle } from "../src/tools.ts";
+import { TITLE_MAX, closingIssueUrls, deriveTitle, issueUrl, normalizeTitle } from "../src/tools.ts";
 import { acquireLock } from "../src/lock.ts";
 
 /** Write a config file to a scratch directory and return its path. */
@@ -43,8 +43,34 @@ test("config: a minimal file gets the documented defaults", () => {
 	assert.equal(config.runtime.sweepIntervalMs, 900_000);
 	assert.equal(config.runtime.maxConcurrentRequests, 8);
 	assert.equal(config.discord.enabled, false);
+	assert.equal(config.board.enforce, true);
+	assert.deepEqual(config.board.statuses, { inProgress: "In Progress", inReview: "In Review", done: "Done" });
 	assert.deepEqual(config.projects, []);
 	assert.ok(config.database.endsWith("state.sqlite"));
+});
+
+test("config: board enforce and status option names are configurable", () => {
+	const config = loadConfig(
+		configFile(`${MINIMAL}board:\n  enforce: false\n  statuses:\n    inProgress: Doing\n    done: Shipped\n`),
+	);
+	assert.equal(config.board.enforce, false);
+	assert.deepEqual(config.board.statuses, { inProgress: "Doing", inReview: "In Review", done: "Shipped" });
+});
+
+test("config: an unknown board status role is rejected", () => {
+	const path = configFile(`${MINIMAL}board:\n  statuses:\n    reviewing: In Review\n`);
+	assert.throws(() => loadConfig(path), /board\.statuses\.reviewing/);
+});
+
+test("closingIssueUrls: reads GitHub closing keywords in all three reference forms", () => {
+	assert.deepEqual(closingIssueUrls("Closes #12.\nFixes owner/other#13\nResolved https://github.com/a/b/issues/14", "owner/repo"), [
+		issueUrl("owner/repo", 12),
+		issueUrl("owner/other", 13),
+		issueUrl("a/b", 14),
+	]);
+	assert.deepEqual(closingIssueUrls("Closes #12 and closes #12", "owner/repo"), [issueUrl("owner/repo", 12)]);
+	assert.deepEqual(closingIssueUrls("mentions #99 without a keyword", "owner/repo"), []);
+	assert.deepEqual(closingIssueUrls("Closes #99", undefined), []);
 });
 
 test("config: a missing model is an error naming the key", () => {

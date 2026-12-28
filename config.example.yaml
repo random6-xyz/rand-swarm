@@ -27,6 +27,17 @@ github:
   projectOwner: your-github-user
   projectNumber: 1
 
+# Board automation: the shared GitHub Project's Status follows the work.
+board:
+  # true: a project's `delegate({ issue })` fails when the issue cannot be moved to In Progress,
+  # and the subagent is not started. false: record a warning and delegate anyway.
+  enforce: true
+  # Status option names on the board, by role (matched case-insensitively).
+  statuses:
+    inProgress: "In Progress"
+    inReview: "In Review"
+    done: "Done"
+
 discord:
   enabled: true
   supervisorChannelId: "000000000000000000"

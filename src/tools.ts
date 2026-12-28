@@ -123,6 +123,38 @@ export function runCommand(
 	});
 }
 
+/** Canonical GitHub issue URL used as the board item key. */
+export function issueUrl(repo: string, number: number): string {
+	return `https://github.com/${repo}/issues/${number}`;
+}
+
+/**
+ * Issue URLs a pull-request body closes: GitHub closing keywords followed by `#N`, `owner/repo#N`,
+ * or a full issue URL. Bare `#N` resolves against `defaultRepo`.
+ */
+export function closingIssueUrls(body: string, defaultRepo: string | undefined): string[] {
+	const pattern = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?\s+(?:https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/(\d+)|([\w.-]+\/[\w.-]+)#(\d+)|#(\d+))/gi;
+	const urls = new Map<string, string>();
+	for (const match of body.matchAll(pattern)) {
+		let repo: string | undefined;
+		let number: string | undefined;
+		if (match[1] && match[2]) {
+			repo = match[1];
+			number = match[2];
+		} else if (match[3] && match[4]) {
+			repo = match[3];
+			number = match[4];
+		} else if (match[5] && defaultRepo) {
+			repo = defaultRepo;
+			number = match[5];
+		}
+		if (!repo || !number) continue;
+		const url = issueUrl(repo, Number(number));
+		urls.set(url.toLowerCase(), url);
+	}
+	return [...urls.values()];
+}
+
 const GITHUB_ACTIONS = [
 	"issue_list",
 	"issue_view",
@@ -158,6 +190,8 @@ interface GithubArgs {
 	draft?: boolean;
 	/** Status option name for project_status, e.g. "In Progress". */
 	status?: string;
+	/** Issue number linked to pr_create/pr_merge/issue_close for the automatic board status change. */
+	issue?: number;
 }
 
 /** State a tool reads: enough of the Harness to read the swarm document. */
@@ -219,7 +253,7 @@ export function createSwarmExtension(options: SwarmToolsOptions) {
 	const github = defineTool({
 		name: "github",
 		description:
-			"Work with GitHub through the `gh` CLI: list, read, create, comment on, close, and reopen issues; list, read, create, and squash-merge pull requests; add an issue to the shared GitHub Project (`project_add`) and move its Status (`project_status`, e.g. Todo, In Progress, In Review, Done). `repo` is `owner/name` and defaults to the calling project's repository. `pr_merge` is refused for a project whose config has merge: false.",
+			"Work with GitHub through the `gh` CLI: list, read, create, comment on, close, and reopen issues; list, read, create, and squash-merge pull requests; add an issue to the shared GitHub Project (`project_add`) and move its Status (`project_status`, e.g. Todo, In Progress, In Review, Done). `pr_create` moves linked issues (`Closes #N` in the body or explicit `issue`) to In Review, and `pr_merge`/`issue_close` move them to Done. `repo` is `owner/name` and defaults to the calling project's repository. `pr_merge` is refused for a project whose config has merge: false.",
 		parameters: obj({
 			action: str({ description: `One of: ${GITHUB_ACTIONS.join(", ")}.` }),
 			repo: opt(str({ description: "Repository as owner/name. Defaults to the calling project's repository." })),
@@ -235,21 +269,30 @@ export function createSwarmExtension(options: SwarmToolsOptions) {
 			projectNumber: opt(int({ description: "Number of the shared GitHub Project." })),
 			url: opt(str({ description: "Issue or pull request URL for project_add or project_status." })),
 			status: opt(str({ description: "Status option to set with project_status, e.g. \"In Progress\" or \"In Review\"." })),
+			issue: opt(int({ description: "Issue number linked to pr_create, pr_merge, or issue_close for the automatic board status change. pr_create/pr_merge also read closing keywords from the PR body." })),
 			draft: opt(bool({ description: "Open the pull request as a draft." })),
 		}),
 		replay: "safe",
 		execute: async (args, api, context) => {
 			const state = await readState(api as unknown as StateReader, context).catch(() => undefined);
 			const caller = state ? projectOfConversation(state, api.conversationId) : undefined;
+			// A subagent acts for the project that delegated it: its conversation carries projectId.
+			let project = caller;
+			if (!project && state) {
+				const info = await api.snapshot(SubagentDoc, api.conversationId, context).catch(() => undefined);
+				if (info?.projectId) project = state.projects[info.projectId];
+			}
 			// A project acts on its own repository by default. The supervisor has none, so it must
 			// say which one — never guess, since a wrong guess writes to the wrong repository.
-			const repo = args.repo ?? caller?.repo;
+			const repo = args.repo ?? project?.repo;
 			if (!GITHUB_ACTIONS.includes(args.action as GithubAction)) {
 				return failure(`Unknown action "${args.action}". Use one of: ${GITHUB_ACTIONS.join(", ")}.`);
 			}
 			try {
 				const githubArgs = { ...args, action: args.action as GithubAction };
-				return { output: [{ type: "text" as const, text: await runGithub(githubArgs, repo, caller, state, config) }] };
+				return {
+					output: [{ type: "text" as const, text: await runGithub(githubArgs, repo, project, state, config, log) }],
+				};
 			} catch (error) {
 				return failure((error as Error).message);
 			}
@@ -562,7 +605,7 @@ export function createSwarmExtension(options: SwarmToolsOptions) {
 	const delegate: ToolRegistration = defineTool({
 		name: "delegate",
 		description:
-			"Start a subagent on one self-contained task in the background and return at once. The subagent shares this working directory and tools but cannot delegate further. Its answer is sent back to this conversation later as a new message when it finishes, so end your turn after launching instead of waiting or polling. `title` is REQUIRED: a short English label (10 characters or less recommended, 30 max, e.g. \"issue #12\", \"issue scan\", \"title edit\") so people can see what the subagent is doing; a call without it fails. Rename it later with set_title.",
+			"Start a subagent on one self-contained task in the background and return at once. The subagent shares this working directory and tools but cannot delegate further. Its answer is sent back to this conversation later as a new message when it finishes, so end your turn after launching instead of waiting or polling. `title` is REQUIRED: a short English label (10 characters or less recommended, 30 max, e.g. \"issue #12\", \"issue scan\", \"title edit\") so people can see what the subagent is doing; a call without it fails. Rename it later with set_title. `issue` is the issue number this task works on: before the subagent starts, the swarm puts the issue on the shared GitHub Project and moves its Status to In Progress; if that fails and `board.enforce` is true, the call fails instead of starting.",
 		parameters: obj({
 			title: str({
 				description: "REQUIRED short English label for people: 10 characters or less recommended, 30 max. Examples: \"issue #12\", \"issue scan\", \"title edit\".",
@@ -570,6 +613,9 @@ export function createSwarmExtension(options: SwarmToolsOptions) {
 			task: str({
 				description: "A complete brief: the goal, the constraints, the files or commands that matter, and what to report back.",
 			}),
+			issue: opt(int({
+				description: "Issue number in the project's repository that this task implements. Required for RUNNER work on an issue: the swarm adds it to the shared GitHub Project and sets Status to In Progress before starting the subagent.",
+			})),
 		}),
 		replay: "safe",
 		execute: async (args, api, context) => {
@@ -581,6 +627,33 @@ export function createSwarmExtension(options: SwarmToolsOptions) {
 				);
 			}
 			const title = normalized.title;
+			const state = await readState(api as unknown as StateReader, context).catch(() => undefined);
+			const caller = state ? projectOfConversation(state, api.conversationId) : undefined;
+			const inferred = /^\s*issue\s+#(\d+)\b/i.exec(title)?.[1];
+			const issueNumber = args.issue ?? (inferred !== undefined ? Number(inferred) : undefined);
+			let boardLine = "";
+			if (issueNumber !== undefined) {
+				if (!Number.isInteger(issueNumber) || issueNumber < 1) return failure("issue must be an issue number of 1 or more.");
+				if (!caller) return failure("`issue` is only accepted from a project agent: it has the repository and shared board.");
+				const url = issueUrl(caller.repo, issueNumber);
+				try {
+					const target = boardTargetFor(caller, config);
+					if (!target) throw new Error("This action needs `projectOwner` and `projectNumber` (or `github.*` in config.yaml).");
+					const moved = await setProjectStatus(target.owner, target.number, url, config.board.statuses.inProgress, caller.path, {
+						addIfMissing: true,
+					});
+					boardLine = `\n${moved}`;
+				} catch (error) {
+					const message = `Could not move ${url} to "${config.board.statuses.inProgress}" on the project board: ${(error as Error).message}`;
+					if (config.board.enforce) {
+						return failure(`${message}. Fix the board (or set board.enforce: false in config.yaml) before delegating this issue.`);
+					}
+					log(message);
+					boardLine = `\nWarning: ${message}.`;
+				}
+			} else if (caller && !/\b(?:scan|audit|triage|survey|verify|verification)\b/i.test(title)) {
+				boardLine = `\nNote: no \`issue\` number was passed, so the board Status was not set to "${config.board.statuses.inProgress}". Pass \`issue\` when delegating work on an open issue.`;
+			}
 			const parentConversationId = Number(api.conversationId);
 			// A call that was in flight during the upgrade from the old foreground delegate already
 			// has a child conversation owned by this tool task; adopt it instead of starting a second.
@@ -617,7 +690,7 @@ export function createSwarmExtension(options: SwarmToolsOptions) {
 				output: [
 					{
 						type: "text" as const,
-						text: `Started subagent ${label} (conversation ${childId}) in the background. Its answer will arrive as a new message when it finishes; end your turn or do other work now — do not wait or poll.`,
+						text: `Started subagent ${label} (conversation ${childId}) in the background. Its answer will arrive as a new message when it finishes; end your turn or do other work now — do not wait or poll.${boardLine}`,
 					},
 				],
 			};
@@ -772,14 +845,15 @@ async function runFailureOf(harness: Harness, conversationId: number, context: C
 async function runGithub(
 	args: GithubArgs,
 	repo: string | undefined,
-	caller: ProjectRecord | undefined,
+	project: ProjectRecord | undefined,
 	state: SwarmState | undefined,
 	config: SwarmConfig,
+	log: (message: string) => void,
 ): Promise<string> {
 	const needsRepo = args.action !== "project_add";
 	if (needsRepo && !repo) throw new Error("This action needs `repo` as owner/name.");
 	const repoArgs = repo ? ["--repo", repo] : [];
-	const cwd = caller?.path;
+	const cwd = project?.path;
 
 	switch (args.action) {
 		case "issue_list":
@@ -809,11 +883,14 @@ async function runGithub(
 			requireNumber(args, "issue_comment");
 			if (!args.body) throw new Error("issue_comment needs `body`.");
 			return (await runCommand("gh", ["issue", "comment", String(args.number), ...repoArgs, "--body-file", "-"], { cwd, input: args.body })).trim();
-		case "issue_close":
+		case "issue_close": {
 			requireNumber(args, "issue_close");
 			if (args.body) await runCommand("gh", ["issue", "comment", String(args.number), ...repoArgs, "--body-file", "-"], { cwd, input: args.body });
 			await runCommand("gh", ["issue", "close", String(args.number), ...repoArgs], { cwd });
-			return `Closed issue #${args.number}.`;
+			const urls = repo ? [issueUrl(repo, args.number!)] : [];
+			const note = await applyStatusToIssues(config, project, urls, "done", cwd, log, "issue_close");
+			return `Closed issue #${args.number}.${note}`;
+		}
 		case "issue_reopen":
 			requireNumber(args, "issue_reopen");
 			await runCommand("gh", ["issue", "reopen", String(args.number), ...repoArgs], { cwd });
@@ -842,10 +919,20 @@ async function runGithub(
 		case "pr_create": {
 			if (!args.title) throw new Error("pr_create needs `title`.");
 			if (!args.head) throw new Error("pr_create needs `head`.");
-			const base = args.base ?? caller?.baseBranch ?? "main";
+			const base = args.base ?? project?.baseBranch ?? "main";
 			const cliArgs = ["pr", "create", ...repoArgs, "--title", args.title, "--body-file", "-", "--head", args.head, "--base", base];
 			if (args.draft) cliArgs.push("--draft");
-			return (await runCommand("gh", cliArgs, { cwd, input: args.body ?? "" })).trim();
+			const created = (await runCommand("gh", cliArgs, { cwd, input: args.body ?? "" })).trim();
+			const urls = new Map<string, string>();
+			if (args.issue !== undefined && repo) {
+				const url = issueUrl(repo, args.issue);
+				urls.set(url.toLowerCase(), url);
+			}
+			if (repo) {
+				for (const url of closingIssueUrls(args.body ?? "", repo)) urls.set(url.toLowerCase(), url);
+			}
+			const note = await applyStatusToIssues(config, project, [...urls.values()], "inReview", cwd, log, "pr_create");
+			return `${created}${note}`;
 		}
 		case "pr_merge": {
 			requireNumber(args, "pr_merge");
@@ -856,18 +943,59 @@ async function runGithub(
 				throw new Error(`Merging is disabled for ${target.repo} (merge: false). Open the pull request and report; a human merges.`);
 			}
 			await runCommand("gh", ["pr", "merge", String(args.number), ...repoArgs, "--squash", "--delete-branch"], { cwd });
-			return `Merged pull request #${args.number}.`;
+			let urls: string[] = [];
+			try {
+				if (args.issue !== undefined && repo) {
+					urls = [issueUrl(repo, args.issue)];
+				} else if (repo) {
+					const view = JSON.parse(
+						await runCommand("gh", ["pr", "view", String(args.number), ...repoArgs, "--json", "url,body"], { cwd }),
+					) as { url?: string; body?: string };
+					const found = new Map<string, string>();
+					for (const url of closingIssueUrls(view.body ?? "", repo)) found.set(url.toLowerCase(), url);
+					// The PR sidebar can link closing issues without a keyword in the body; ask GitHub.
+					if (view.url) {
+						try {
+							const raw = await runCommand(
+								"gh",
+								[
+									"api",
+									"graphql",
+									"-f",
+									'query($url: URI!) { resource(url: $url) { ... on PullRequest { closingIssuesReferences(first: 20) { nodes { url number } } } } }',
+									"-F",
+									`url=${view.url}`,
+								],
+								{ cwd },
+							);
+							const data = JSON.parse(raw) as {
+								data?: { resource?: { closingIssuesReferences?: { nodes?: { url?: string }[] } } };
+							};
+							for (const node of data.data?.resource?.closingIssuesReferences?.nodes ?? []) {
+								if (typeof node.url === "string" && node.url !== "") found.set(node.url.toLowerCase(), node.url);
+							}
+						} catch (error) {
+							log(`pr_merge: closingIssuesReferences query failed for #${args.number}: ${(error as Error).message}`);
+						}
+					}
+					urls = [...found.values()];
+				}
+			} catch (error) {
+				log(`pr_merge: could not read linked issues for #${args.number}: ${(error as Error).message}`);
+			}
+			const note = await applyStatusToIssues(config, project, urls, "done", cwd, log, "pr_merge");
+			return `Merged pull request #${args.number}.${note}`;
 		}
 		case "project_add": {
 			if (!args.url) throw new Error("project_add needs `url`.");
-			const { owner, number } = projectTarget(args, caller, config);
+			const { owner, number } = projectTarget(args, project, config);
 			await runCommand("gh", ["project", "item-add", String(number), "--owner", owner, "--url", args.url], { cwd });
 			return `Added ${args.url} to project ${owner}/${number}.`;
 		}
 		case "project_status": {
 			if (!args.url) throw new Error("project_status needs `url`.");
 			if (!args.status) throw new Error("project_status needs `status`.");
-			const { owner, number } = projectTarget(args, caller, config);
+			const { owner, number } = projectTarget(args, project, config);
 			return await setProjectStatus(owner, number, args.url, args.status, cwd);
 		}
 		case "repo_view":
@@ -880,13 +1008,59 @@ async function runGithub(
 /** The shared GitHub Project an action targets: explicit arguments, else the project, else config. */
 function projectTarget(
 	args: GithubArgs,
-	caller: ProjectRecord | undefined,
+	project: ProjectRecord | undefined,
 	config: SwarmConfig,
 ): { owner: string; number: number } {
-	const number = args.projectNumber ?? caller?.projectNumber ?? config.github.projectNumber;
-	const owner = args.projectOwner ?? caller?.projectOwner ?? config.github.projectOwner;
+	const number = args.projectNumber ?? project?.projectNumber ?? config.github.projectNumber;
+	const owner = args.projectOwner ?? project?.projectOwner ?? config.github.projectOwner;
 	if (number === undefined || !owner) throw new Error("This action needs `projectOwner` and `projectNumber` (or `github.*` in config.yaml).");
 	return { owner, number };
+}
+
+/** The board target for a project's automatic transitions: project settings, else config. */
+function boardTargetFor(
+	project: ProjectRecord | undefined,
+	config: SwarmConfig,
+): { owner: string; number: number } | undefined {
+	const number = project?.projectNumber ?? config.github.projectNumber;
+	const owner = project?.projectOwner ?? config.github.projectOwner;
+	return owner !== undefined && number !== undefined ? { owner, number } : undefined;
+}
+
+/** Move an issue to one of the configured board statuses, adding it to the board if missing. */
+async function moveIssueStatus(
+	config: SwarmConfig,
+	project: ProjectRecord | undefined,
+	url: string,
+	statusKey: keyof SwarmConfig["board"]["statuses"],
+	cwd: string | undefined,
+): Promise<string> {
+	const target = boardTargetFor(project, config);
+	if (!target) throw new Error("This action needs `projectOwner` and `projectNumber` (or `github.*` in config.yaml).");
+	return await setProjectStatus(target.owner, target.number, url, config.board.statuses[statusKey], cwd, { addIfMissing: true });
+}
+
+/** Apply a board status transition to every linked issue; failures become warnings, not errors. */
+async function applyStatusToIssues(
+	config: SwarmConfig,
+	project: ProjectRecord | undefined,
+	urls: readonly string[],
+	statusKey: keyof SwarmConfig["board"]["statuses"],
+	cwd: string | undefined,
+	log: (message: string) => void,
+	label: string,
+): Promise<string> {
+	const lines: string[] = [];
+	for (const url of urls) {
+		try {
+			lines.push(await moveIssueStatus(config, project, url, statusKey, cwd));
+		} catch (error) {
+			const warning = `board warning (${label}): ${(error as Error).message}`;
+			log(warning);
+			lines.push(warning);
+		}
+	}
+	return lines.length > 0 ? `\n${lines.join("\n")}` : "";
 }
 
 /** Normalize an issue/PR URL for comparison: scheme, host, trailing slash, case. */
@@ -895,11 +1069,70 @@ function sameUrl(a: string, b: string): boolean {
 	return clean(a) === clean(b);
 }
 
+interface BoardMeta {
+	projectId: string;
+	fieldId: string;
+	options: { id: string; name: string }[];
+}
+
+const BOARD_META_TTL_MS = 10 * 60_000;
+const boardMetaCache = new Map<string, { at: number; meta: BoardMeta }>();
+
+/** Resolve the project id and Status field/options, cached briefly to keep transitions fast. */
+async function boardMeta(owner: string, number: number, cwd: string | undefined): Promise<BoardMeta> {
+	const key = `${owner}/${number}`;
+	const cached = boardMetaCache.get(key);
+	if (cached && Date.now() - cached.at < BOARD_META_TTL_MS) return cached.meta;
+	const project = JSON.parse(await runCommand("gh", ["project", "view", String(number), "--owner", owner, "--format", "json"], { cwd })) as {
+		id?: string;
+	};
+	if (!project.id) throw new Error(`gh project view returned no project id for ${owner}/${number}.`);
+	const fields = JSON.parse(
+		await runCommand("gh", ["project", "field-list", String(number), "--owner", owner, "--format", "json", "--limit", "100"], { cwd }),
+	) as { fields?: { id?: string; name?: string; options?: { id?: string; name?: string }[] }[] };
+	const field = fields.fields?.find((candidate) => candidate.name?.trim().toLowerCase() === "status");
+	if (!field?.id) throw new Error(`project ${owner}/${number} has no Status field.`);
+	const meta: BoardMeta = {
+		projectId: project.id,
+		fieldId: field.id,
+		options: (field.options ?? []).flatMap((option) =>
+			option.id && option.name ? [{ id: option.id, name: option.name }] : [],
+		),
+	};
+	boardMetaCache.set(key, { at: Date.now(), meta });
+	return meta;
+}
+
+async function findBoardItemId(
+	owner: string,
+	number: number,
+	url: string,
+	cwd: string | undefined,
+): Promise<string | undefined> {
+	const items = JSON.parse(
+		await runCommand("gh", ["project", "item-list", String(number), "--owner", owner, "--format", "json", "--limit", "1000"], { cwd }),
+	) as { items?: { id?: string; content?: { url?: string } }[] };
+	return items.items?.find((candidate) => candidate.content?.url !== undefined && sameUrl(candidate.content.url, url))?.id;
+}
+
+/** Add the issue to the board when it is missing and return its item id. */
+async function ensureBoardItem(owner: string, number: number, url: string, cwd: string | undefined): Promise<string> {
+	let id = await findBoardItemId(owner, number, url, cwd);
+	if (id) return id;
+	await runCommand("gh", ["project", "item-add", String(number), "--owner", owner, "--url", url], { cwd });
+	for (let attempt = 0; attempt < 2 && !id; attempt++) {
+		if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 300));
+		id = await findBoardItemId(owner, number, url, cwd);
+	}
+	if (!id) throw new Error(`${url} was added to project ${owner}/${number} but its item id could not be found.`);
+	return id;
+}
+
 /**
  * Move an issue or pull request on the shared GitHub Project to a Status option. `gh project
  * item-edit` wants four GraphQL ids, so this resolves them the way the gh docs describe: the
  * project id from `project view`, the Status field and option ids from `field-list`, and the
- * item id from `item-list` by the issue's URL.
+ * item id from `item-list` by the issue's URL. `addIfMissing` puts an issue on the board first.
  */
 async function setProjectStatus(
 	owner: string,
@@ -907,40 +1140,27 @@ async function setProjectStatus(
 	url: string,
 	status: string,
 	cwd: string | undefined,
+	options: { addIfMissing?: boolean } = {},
 ): Promise<string> {
-	const project = JSON.parse(await runCommand("gh", ["project", "view", String(number), "--owner", owner, "--format", "json"], { cwd })) as {
-		id?: string;
-	};
-	if (!project.id) throw new Error(`gh project view returned no project id for ${owner}/${number}.`);
-
-	const fields = JSON.parse(
-		await runCommand("gh", ["project", "field-list", String(number), "--owner", owner, "--format", "json", "--limit", "100"], { cwd }),
-	) as { fields?: { id?: string; name?: string; options?: { id?: string; name?: string }[] }[] };
-	const field = fields.fields?.find((candidate) => candidate.name?.toLowerCase() === "status");
-	if (!field?.id) throw new Error(`project ${owner}/${number} has no Status field.`);
-	const option = field.options?.find((candidate) => candidate.name?.toLowerCase() === status.toLowerCase());
-	if (!option?.id) {
-		const known = (field.options ?? []).map((candidate) => candidate.name).join(", ");
+	const meta = await boardMeta(owner, number, cwd);
+	const option = meta.options.find((candidate) => candidate.name.trim().toLowerCase() === status.trim().toLowerCase());
+	if (!option) {
+		const known = meta.options.map((candidate) => candidate.name).join(", ");
 		throw new Error(`project ${owner}/${number} has no Status "${status}" (available: ${known}).`);
 	}
-
-	const items = JSON.parse(
-		await runCommand("gh", ["project", "item-list", String(number), "--owner", owner, "--format", "json", "--limit", "1000"], { cwd }),
-	) as { items?: { id?: string; content?: { url?: string } }[] };
-	const item = items.items?.find((candidate) => candidate.content?.url !== undefined && sameUrl(candidate.content.url, url));
-	if (!item?.id) throw new Error(`${url} is not on project ${owner}/${number}; add it with project_add first.`);
-
+	const itemId = options.addIfMissing ? await ensureBoardItem(owner, number, url, cwd) : await findBoardItemId(owner, number, url, cwd);
+	if (!itemId) throw new Error(`${url} is not on project ${owner}/${number}; add it with project_add first.`);
 	await runCommand(
 		"gh",
 		[
 			"project",
 			"item-edit",
 			"--id",
-			item.id,
+			itemId,
 			"--project-id",
-			project.id,
+			meta.projectId,
 			"--field-id",
-			field.id,
+			meta.fieldId,
 			"--single-select-option-id",
 			option.id,
 		],
