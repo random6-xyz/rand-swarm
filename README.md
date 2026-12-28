@@ -216,3 +216,7 @@ prompts/          supervisor, project, subagent instructions (Korean)
 ```
 
 KiSS: no build step, no framework, no dashboard.
+
+## License
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for the full text.
