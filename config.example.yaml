@@ -42,6 +42,28 @@ runtime:
   failureBackoffMs: 300000
   # Idle pulse that hands each project its mail and continues its work. 0 disables it.
   sweepIntervalMs: 900000
+  # Most model (API) requests in flight at once across the whole swarm (supervisor, projects,
+  # and subagents together). Requests over the limit wait their turn instead of failing.
+  maxConcurrentRequests: 8
+
+# Per-model compaction thresholds, as percentages of the model's contextWindow in models.json.
+# `profile` applies to every model in models.json; a `models` entry overrides it field by field.
+# Presets, expressed against a 1Mi window (1,048,576 tokens):
+#   cost     — force compact 256K, reserve 786432, keep recent 32768, background 32768
+#   balanced — force compact 384K, reserve 655360, keep recent 65536, background 65536
+#   long     — force compact 512K, reserve 524288, keep recent 131072, background 65536
+# Without a profile or entry, a model keeps Pi Durable's defaults (blocking at contextWindow -
+# 16384, background 32768 tokens below it, 20000 recent tokens kept).
+#compaction:
+#  profile: balanced
+#  models:
+#    openkodo/deepseek-v4.1-flash-1214:
+#      # The next request waits for a compaction above this share of the window.
+#      compactAtPercent: 37.5
+#      # Background compaction starts here (must be below compactAtPercent); 0 disables it.
+#      backgroundAtPercent: 31.25
+#      # Recent context a summary keeps verbatim (must be below compactAtPercent).
+#      keepRecentPercent: 6.25
 
 git:
   baseBranch: main
@@ -54,7 +76,12 @@ projects:
     repo: your-github-user/example
     path: /home/you/src/example
     baseBranch: main
+    # Whether this project is active. false means nothing runs for it and no project agent is
+    # created at all; enable it here again to bring it back.
+    enabled: true
     # May this project's agent merge its own pull requests? false leaves merging to a human.
     merge: true
+    # How many subagents the project's scheduler is advised to run at once.
+    recommendedParallelSubagents: 2
     projectNumber: 1
     channelId: "000000000000000000"

@@ -10,6 +10,7 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Context } from "@earendil-works/chord/context";
 import { Codemode, CODEMODE_ONLY } from "./codemode.ts";
+import { Semaphore } from "./concurrency.ts";
 import {
 	GenerationTask,
 	Harness,
@@ -24,9 +25,11 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import type { SwarmConfig } from "./config.ts";
+import { resolveCompaction } from "./compaction.ts";
 import { Discord, postNotice, type Notice } from "./discord.ts";
-import { createModels } from "./models.ts";
+import { createModels, limitModels } from "./models.ts";
 import { configureProjectConversation, createProjectConversation, readPrompt } from "./provision.ts";
+import { createSkillsExtension } from "./skills.ts";
 import {
 	SUPERVISOR,
 	SwarmStateDoc,
@@ -37,7 +40,7 @@ import {
 	type ProjectRecord,
 	type SwarmState,
 } from "./state.ts";
-import { SUPERVISOR_CONVERSATION, answerOf, createSwarmExtension, projectOfConversation } from "./tools.ts";
+import { SUBAGENT_TASK_KIND, SUPERVISOR_CONVERSATION, answerOf, createSwarmExtension, projectOfConversation } from "./tools.ts";
 
 export interface SwarmOptions {
 	config: SwarmConfig;
@@ -67,7 +70,18 @@ export function classify(reason: string, detail: string | undefined): "authentic
 
 /** Whether two project records carry the same config-owned fields. */
 function sameProject(a: ProjectRecord, b: ProjectRecord): boolean {
-	const fields = ["name", "repo", "path", "baseBranch", "merge", "projectOwner", "projectNumber", "channelId"] as const;
+	const fields = [
+		"name",
+		"repo",
+		"path",
+		"baseBranch",
+		"enabled",
+		"merge",
+		"recommendedParallelSubagents",
+		"projectOwner",
+		"projectNumber",
+		"channelId",
+	] as const;
 	return fields.every((field) => a[field] === b[field]);
 }
 
@@ -102,6 +116,8 @@ export class Swarm {
 	async start(): Promise<void> {
 		const { config } = this;
 		const models = await createModels(config);
+		const compaction = resolveCompaction(config.compaction, models.models);
+		const limiter = new Semaphore(config.runtime.maxConcurrentRequests);
 		const storage = await openNodeSqliteStorage(config.database);
 
 		this.registry = createRegistry();
@@ -124,13 +140,14 @@ export class Swarm {
 
 		this.registry.install(CodingTools);
 		this.registry.install(Codemode);
+		this.registry.install(createSkillsExtension({ log: this.log }));
 		this.registry.install(extension);
 		this.registry.install(this.noticeExtension());
 
 		this.harness = await Harness.open(
 			storage,
 			{
-				models: models.models,
+				models: limitModels(models.models, limiter),
 				registry: this.registry,
 				settings: {
 					retry: {
@@ -140,6 +157,7 @@ export class Swarm {
 					},
 					stream: { timeoutMs: config.runtime.modelTimeoutMs },
 					toolExecution: "parallel",
+					...(compaction ? { compaction: compaction.settings } : {}),
 				},
 				env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? process.cwd() }),
 				onReport: (report) => {
@@ -156,6 +174,8 @@ export class Swarm {
 		this.harness.closed.then((end) => {
 			if (end.kind === "failed") this.log(`harness closed after a failure: ${String(end.error)}`);
 		});
+		this.log(`at most ${config.runtime.maxConcurrentRequests} model request(s) in flight at once`);
+		for (const line of compaction?.log ?? []) this.log(line);
 
 		await this.bootstrap(models);
 		this.harness.resume();
@@ -199,6 +219,8 @@ export class Swarm {
 		await root.configure({ instructions: readPrompt("supervisor"), modelTools: CODEMODE_ONLY }, BACKGROUND_CONTEXT);
 
 		const state = await readState(this.harness, BACKGROUND_CONTEXT);
+		/** Projects disabled in config.yaml that still have an agent conversation from before. */
+		const disabledWithAgents: { id: string; conversationId: number }[] = [];
 		for (const project of config.projects) {
 			const existing = state.projects[project.id];
 			const record: ProjectRecord = {
@@ -207,12 +229,34 @@ export class Swarm {
 				repo: project.repo,
 				path: project.path,
 				baseBranch: project.baseBranch,
+				enabled: project.enabled,
 				merge: project.merge,
+				recommendedParallelSubagents: project.recommendedParallelSubagents,
 				...(project.projectOwner ? { projectOwner: project.projectOwner } : {}),
 				...(project.projectNumber !== undefined ? { projectNumber: project.projectNumber } : {}),
 				...(project.channelId ? { channelId: project.channelId } : {}),
 				createdAt: existing?.createdAt ?? new Date().toISOString(),
 			};
+			if (!project.enabled) {
+				// A disabled project does nothing: no agent is created for it, and one that existed
+				// from before stays stopped (its conversation is kept for when it is enabled again).
+				if (existing) {
+					const stopped: ProjectRecord = {
+						...record,
+						...(existing.conversationId !== undefined ? { conversationId: existing.conversationId } : {}),
+					};
+					if (!sameProject(existing, stopped)) {
+						await this.harness.commit(async (tx) => {
+							(await stateIn(tx)).projects[project.id] = stopped;
+						}, BACKGROUND_CONTEXT);
+						this.log(`project ${project.id} disabled in config.yaml; it will not run`);
+					}
+					if (existing.conversationId !== undefined) {
+						disabledWithAgents.push({ id: project.id, conversationId: existing.conversationId });
+					}
+				}
+				continue;
+			}
 			if (!existing?.conversationId) {
 				await this.registerProject(project.id, record);
 				continue;
@@ -231,9 +275,48 @@ export class Swarm {
 		}
 
 		// Adopt projects the state already knows but that config.yaml dropped: they keep working.
-		const known = projectList(state).filter((project) => !project.conversationId);
+		const known = projectList(state).filter((project) => !project.conversationId && project.enabled !== false);
 		for (const project of known) {
 			await this.attachConversation(project);
+		}
+
+		// The Harness resumes interrupted work when it opens, so a disabled project with an agent
+		// conversation from before must have its in-flight work (and its subagents) stopped here;
+		// otherwise it would run once more on every restart.
+		await this.stopDisabledProjects(disabledWithAgents);
+	}
+
+	/** Abort and drain whatever a disabled project's old agent conversation still had in flight. */
+	private async stopDisabledProjects(stopped: readonly { id: string; conversationId: number }[]): Promise<void> {
+		const withdrawQueued = async (conversationId: number): Promise<void> => {
+			const inspection = await this.harness.inspect(BACKGROUND_CONTEXT);
+			for (const submission of inspection.submissions) {
+				if ((submission.conversationId as unknown as number) !== conversationId) continue;
+				if (submission.status !== "queued") continue;
+				await this.harness.abortSubmission(submission.id, BACKGROUND_CONTEXT, conversationId as never).catch(() => undefined);
+			}
+		};
+		for (const { id, conversationId } of stopped) {
+			const conversation = await this.harness.conversation(conversationId as never, BACKGROUND_CONTEXT);
+			if (!conversation) continue;
+			// Withdraw queued inputs before aborting: they carry onAbort: "keep", and a run ended by
+			// the abort must not immediately start another one from the queue.
+			await withdrawQueued(conversationId);
+			try {
+				// Aborting turns the scheduler on, so wait for the cascade to settle, but never hang boot.
+				const timeout = new Promise<void>((resolve) => {
+					const timer = setTimeout(resolve, 60_000);
+					timer.unref?.();
+				});
+				await Promise.race([
+					conversation.abort(BACKGROUND_CONTEXT, { background: true }).then(() => undefined),
+					timeout,
+				]);
+			} catch (error) {
+				this.log(`project ${id}: could not stop its agent conversation ${conversationId}: ${(error as Error).message}`);
+			}
+			await withdrawQueued(conversationId);
+			this.log(`project ${id} is disabled; stopped its agent conversation ${conversationId}`);
 		}
 	}
 
@@ -300,7 +383,7 @@ export class Swarm {
 		const state = await readState(this.harness, BACKGROUND_CONTEXT);
 		const text = content.trim();
 		if (!text) return;
-		const project = projectList(state).find((candidate) => candidate.channelId === channelId);
+		const project = projectList(state).find((candidate) => candidate.channelId === channelId && candidate.enabled !== false);
 		const supervisor = this.config.discord.supervisorChannelId;
 		const target = project?.conversationId ?? (channelId === supervisor ? SUPERVISOR_CONVERSATION : undefined);
 		if (target === undefined) {
@@ -356,8 +439,18 @@ export class Swarm {
 	async sweep(): Promise<void> {
 		if (this.stopping) return;
 		const state = await readState(this.harness, BACKGROUND_CONTEXT);
+		// A project that answered after launching background subagents is idle while they work;
+		// do not nudge it with a new tick before their answers have come back.
+		const inspection = await this.harness.inspect(BACKGROUND_CONTEXT);
+		const delegating = new Set(
+			inspection.tasks
+				.filter((task) => task.record.kind === SUBAGENT_TASK_KIND)
+				.map((task) => Number(task.record.conversationId)),
+		);
 		for (const project of projectList(state)) {
 			if (!project.conversationId) continue;
+			if (project.enabled === false) continue;
+			if (delegating.has(project.conversationId)) continue;
 			if (!(await this.isIdle(project.conversationId))) continue;
 			await this.say(
 				project.conversationId,
@@ -396,14 +489,16 @@ export class Swarm {
 
 	/** Which agent this conversation is, for the prompt. Korean: the prompts are Korean. */
 	private async callerLine(conversationId: number): Promise<string | undefined> {
-		if (conversationId === SUPERVISOR_CONVERSATION) return "너는 이 스웜의 슈퍼바이저다.";
+		const limit = `전체 스웜의 동시 API 요청은 최대 ${this.config.runtime.maxConcurrentRequests}개다. 한도를 넘는 요청은 실패하지 않고 차례를 기다린다.`;
+		if (conversationId === SUPERVISOR_CONVERSATION) return `너는 이 스웜의 슈퍼바이저다. ${limit}`;
 		const state: SwarmState = (await this.harness.snapshot(SwarmStateDoc, BACKGROUND_CONTEXT)) ?? emptyState();
 		const project = projectOfConversation(state, conversationId);
 		if (project) {
 			const merge = project.merge === false
 				? "이 프로젝트는 머지 권한이 없다(merge: false). PR을 열고 검토와 보고까지만 하고, 머지는 사람이 한다."
 				: "이 프로젝트는 머지 권한이 있다. 검사가 초록이고 올바르면 PR을 머지한다.";
-			return `너는 ${project.name} (${project.repo}) 프로젝트 에이전트, 즉 이 프로젝트의 스케줄러다. 작업 디렉터리는 ${project.path}다. 직접 구현하지 않고 서브에이전트에게 맡긴다. ${merge}`;
+			const parallel = project.recommendedParallelSubagents ?? 2;
+			return `너는 ${project.name} (${project.repo}) 프로젝트 에이전트, 즉 이 프로젝트의 스케줄러다. 작업 디렉터리는 ${project.path}다. 직접 구현하지 않고 서브에이전트에게 맡긴다. ${merge} 한 라운드에 서브에이전트 ${parallel}개를 Promise.all로 동시에 띄우는 것이 권장된다. 1개씩 순차로 띄우지 않는다. delegate는 백그라운드로 시작하고 바로 답하며, 서브에이전트의 결과는 새 메시지로 돌아온다. 위임한 뒤에는 기다리지 말고 답을 마쳐 턴을 끝내라. ${limit}`;
 		}
 		return "너는 위임받은 작업 하나를 수행하는 서브에이전트다.";
 	}

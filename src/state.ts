@@ -19,8 +19,12 @@ export type ProjectRecord = {
 	/** Working directory outside rand-swarm; never cloned into it. */
 	path: string;
 	baseBranch: string;
+	/** Whether the project is active. Absent on old records means enabled. */
+	enabled?: boolean;
 	/** Whether the project's agent may merge pull requests into `baseBranch`. */
 	merge: boolean;
+	/** How many subagents the project's scheduler is advised to run at once. */
+	recommendedParallelSubagents?: number;
 	/** Shared GitHub Project number and owner, when the project is on the board. */
 	projectOwner?: string;
 	projectNumber?: number;
@@ -46,7 +50,55 @@ export const SwarmStateDoc = defineDoc<SwarmState & JsonObject>({
 	checkpointWhen: () => false,
 });
 
+/** What the swarm knows about one subagent conversation beyond its transcript. */
+export type SubagentInfo = {
+	version: number;
+	/** Short English label the scheduler gave the work; empty until one is set. */
+	title?: string | undefined;
+	/** The delegate task that owns this conversation. */
+	taskId?: number | undefined;
+	/** Who delegated: the supervisor itself, or one project. */
+	parentKind: "project" | "supervisor";
+	/** The project id when `parentKind` is "project". */
+	projectId?: string | undefined;
+	createdAt: string;
+	updatedAt: string;
+};
+
+/** Mutable per-subagent document: the title `set_title` rewrites and the monitor shows. */
+export const SubagentDoc = defineDoc<SubagentInfo & JsonObject>({
+	kind: "swarm.subagent",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () => ({ version: 1, parentKind: "project", createdAt: "", updatedAt: "" }),
+	checkpointWhen: () => false,
+});
+
 export const SUPERVISOR = "supervisor";
+
+/** Hard limit for a subagent title; 10 characters or fewer is the recommended length. */
+export const TITLE_MAX = 30;
+
+/**
+ * Derive a fallback subagent title from a task brief when the caller gave none (a delegate
+ * that omitted `title`, an adopted child of an older process, or a stored document whose title
+ * was left empty). Deterministic and always a valid ASCII title within `TITLE_MAX`.
+ */
+export function deriveTitle(task: string | undefined, fallbackId?: number): string {
+	const compact = (task ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+	if (compact !== "") {
+		const issue = compact.match(/#(\d+)\b/);
+		if (issue) return `issue #${issue[1]}`;
+		if (/\b(FIND|audit|triage|scan)\b/i.test(compact)) return "issue scan";
+		if (/\b(RUNNER|verify|verification|QA)\b/i.test(compact)) return "verify";
+		if (/\b(IMPL|implement|fix|refactor|bugfix)\b/i.test(compact)) return "impl";
+		const ascii = compact.replace(/[^\x20-\x7e]+/g, " ").replace(/\s+/g, " ").trim();
+		if (ascii !== "") return ascii.slice(0, TITLE_MAX).trim();
+	}
+	return `task ${fallbackId ?? "?"}`;
+}
 
 export function nowIso(): string {
 	return new Date().toISOString();

@@ -45,6 +45,7 @@ because they are what the agents read.
 ./swarm.sh start      # background, logs to data/swarm.log
 ./swarm.sh status
 ./swarm.sh agents     # the current agents: supervisor, projects, active subagents
+./swarm.sh monitor    # live view, refreshed every second (fits half a 14" screen; q quits, p pauses, r refreshes)
 ./swarm.sh logs 200
 ./swarm.sh restart
 ./swarm.sh stop
@@ -87,8 +88,10 @@ subagent. The subagent is the one that edits code.
 
 1. Reads the open issues and pull requests (GitHub) and the repository (`read`).
 2. Picks the most valuable next changes and briefs subagents with `delegate` — several at once,
-   through `Promise.all` in one code-mode script, so they work in parallel.
+   through `Promise.all` in one code-mode script. `delegate` returns at once: the project ends its
+   turn and goes idle while the subagents run in the background.
 3. Each subagent works in its own worktree and branch, tests, pushes, and opens a pull request.
+   When it finishes, its answer arrives back in the project conversation as a follow-up message.
 4. The project agent checks the result and the PR state, moves the board's Status (`project_status`),
    merges once the checks pass (when the project allows merging), closes the issue with what
    landed, and tells the supervisor.
@@ -101,6 +104,47 @@ subagent, and no further.
 Merging is a per-project permission in `config.yaml`: `merge: true` (the default) lets the
 project's agent merge its own pull requests, `merge: false` leaves the merge to a human — the
 agent opens and reviews the pull request, and `github`'s `pr_merge` refuses to run.
+
+`enabled: true` (the default) per project lets it run; `enabled: false` makes the project do
+nothing at all — no project agent is created, its channel is ignored, and the idle pulse skips
+it. `recommendedParallelSubagents` (default 2) tells the project's scheduler how many subagents
+to run at once, and `runtime.maxConcurrentRequests` (default 8) caps how many model requests the
+whole swarm has in flight at once, queueing the rest instead of failing.
+
+## Compaction
+
+Pi Durable shrinks what the model sees when a conversation grows: it summarizes older entries and
+keeps the recent ones verbatim. Its policy is absolute token counts, so rand-swarm lets you set
+the thresholds as percentages of each model's `contextWindow` in `models.json`:
+
+```yaml
+compaction:
+  profile: balanced           # cost | balanced | long, applied to every model in models.json
+  models:                     # optional per-model overrides, field by field
+    openkodo/deepseek-v4.1-flash-1214:
+      compactAtPercent: 37.5  # the next request waits for a compaction above this share
+      backgroundAtPercent: 31.25 # background compaction starts here; 0 disables it
+      keepRecentPercent: 6.25 # recent context the summary keeps verbatim
+```
+
+The presets are the recommended thresholds for a 1Mi window (1,048,576 tokens), expressed as
+percentages so they scale to whatever window a model declares:
+
+| preset | force compact | reserveTokens | keepRecentTokens | backgroundTokens |
+|---|---|---|---|---|
+| `cost` (성능·비용 우선) | 256K (25%) | 786432 | 32768 (3.125%) | 32768 |
+| `balanced` (균형, 추천) | 384K (37.5%) | 655360 | 65536 (6.25%) | 65536 |
+| `long` (장기 작업 우선) | 512K (50%) | 524288 | 131072 (12.5%) | 65536 |
+
+- `models` keys are the exact `"provider/modelId"`; a field it sets beats the profile, and the
+  rest stays the profile's. Without a profile or an entry, a model keeps Pi Durable's defaults
+  (blocking at `contextWindow - 16384`, background 32768 tokens below it, 20000 recent tokens).
+- Percentages are above 0 and at most 100 (`backgroundAtPercent` and `keepRecentPercent` also
+  accept 0); both must stay below `compactAtPercent`.
+- A model missing from `models.json`, with no `contextWindow`, or whose thresholds leave no room
+  above its kept tokens fails the boot.
+- The resolved thresholds are logged at startup, e.g.
+  `compaction openkodo/deepseek-v4.1-flash-1214: compact at 37.5% (375000 tokens), ...`
 
 ## Develop
 
@@ -132,18 +176,36 @@ YAML
 node test/probe.mts /tmp/sw/config.yaml
 ```
 
+## Skills
+
+Each agent is offered the skills its own directory carries. Every `.agents/skills/<name>/SKILL.md`
+with valid frontmatter (`name`, `description`) is listed — name, description, and absolute path — in
+a `<skills>` prompt section; the model reads the `SKILL.md` with `read` when the task calls for it.
+
+- The supervisor sees rand-swarm's own `.agents/skills`; a project agent and its subagents see the
+  project checkout's `.agents/skills` (untracked and ignored files included — the scan reads the
+  filesystem, never git).
+- `disable-model-invocation: true` skills are skipped; there is no `/skill:` command in the swarm.
+- A subagent tasked with adding a skill writes `.agents/skills/<name>/SKILL.md` and commits it with
+  the change. Before making its worktree a subagent runs `git fetch origin` and
+  `git pull --ff-only origin <base>` in the project checkout, so merged skills reach the next agent.
+
 ## Layout
 
 ```text
 src/main.ts       entry point: config, lock, signals
 src/agents.ts     Harness wiring, project bootstrap, idle sweep, API-failure notices
 src/codemode.ts   the one tool the model is offered
+src/compaction.ts per-model compaction percentages resolved against models.json
 src/config.ts     config.yaml loading and validation
+src/concurrency.ts the global API request semaphore
 src/discord.ts    gateway + REST client
-src/list-agents.ts `swarm.sh agents`
+src/list-agents.ts `swarm.sh agents`: the agent list, activity, uptime and usage
+src/monitor.ts    `swarm.sh monitor`: the live, one-second frame
 src/lock.ts       one writer per database
 src/models.ts     models.json providers and their keys from .env
 src/provision.ts  how project and subagent conversations are configured
+src/skills.ts     the `<skills>` section from each directory's .agents/skills
 src/state.ts      the project registry document
 src/tools.ts      the swarm tool namespace
 prompts/          supervisor, project, subagent instructions (Korean)

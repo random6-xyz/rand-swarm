@@ -64,17 +64,31 @@ Supervisor (root conversation)
   implement anything itself**, and that is enforced, not just asked: the project conversation's
   tool filter removes `write`, `edit`, and `bash`, so the only way it can change a repository is
   through a subagent.
-- **A subagent is a task-owned conversation** created by the `delegate` tool. It inherits the
-  caller's working directory, gets the implementation tools back (`read`, `write`, `edit`,
-  `bash`), and loses the `delegate` tool, so **delegation is one level deep**. The subagent is
-  what makes the branch and worktree, implements, tests, pushes, and opens the pull request.
+- **A subagent is a task-owned conversation** created by the `delegate` tool and owned by a
+  background anchor task (`swarm.subagent.run`) in the caller's conversation. `delegate` returns
+  at once; the caller's run answers and its conversation goes idle while the subagent works. It
+  inherits the caller's working directory, gets the implementation tools back (`read`, `write`,
+  `edit`, `bash`), and loses the `delegate` tool, so **delegation is one level deep**. The
+  subagent is what makes the branch and worktree, implements, tests, pushes, and opens the pull
+  request. When it finishes, the anchor task posts its answer (or failure) back to the caller's
+  conversation as a follow-up input, which starts a new run for the caller.
+- **Every subagent carries a short title.** `delegate({ title, task })` requires `title` (a call
+  without it fails) and stores it in the subagent conversation's `swarm.subagent` document
+  together with the conversation itself. The title is a short English label for people — 10
+  characters or less recommended, 30 max, e.g. `issue #12`, `issue scan`, `title edit`. When a
+  stored document has no title (older children, or an adopted in-flight delegate), the
+  scheduler derives a fallback from the anchor task's brief (`deriveTitle`: issue number,
+  role keywords, or the first words of the brief) so the monitor never shows a bare `sub`.
+  It is mutable: `set_title({ title, conversationId? })` renames a subagent the caller delegated
+  (or itself, from inside the subagent), and `list_subagents({})` lists the children with
+  their ids, titles, and busy state.
 - **Conversations with nowhere to join.** Every conversation the swarm needs is created in a
   commit, with its configuration in that same commit, so a crash between creating a
   conversation and configuring it is impossible.
 - **All agents are code mode only.** The model is offered exactly one tool, `codemode`, and
   reaches the coding tools (`read`, `write`, `edit`, `bash`) and the swarm tools
-  (`github`, `list_projects`, `add_project`, `send_message`, `notify`, `delegate`) from inside
-  a script as `await tools.<name>(args)`.
+  (`github`, `list_projects`, `add_project`, `send_message`, `notify`, `delegate`,
+  `list_subagents`, `set_title`) from inside a script as `await tools.<name>(args)`.
 - **Projects never talk to each other.** A project may only address `supervisor`; the
   supervisor may address any project. Everything crosses through the supervisor.
 - **Projects are added, never removed.** The supervisor creates projects with `add_project`
@@ -90,6 +104,15 @@ Supervisor (root conversation)
   project record at boot (and re-synced whenever the file changes), is shown to the agent in its
   prompt section and `list_projects`, and `github`'s `pr_merge` refuses a project with
   `merge: false` — so the permission is enforced, not just described.
+- **`enabled` is the per-project on/off switch.** `enabled: true` (the default) runs the project;
+  `enabled: false` means the project does nothing at all — no project agent conversation is
+  created for it, an existing one is not configured or swept, its in-flight runs and subagents
+  are aborted at boot (so `Harness.resume()` cannot run it once more), its queued inputs are
+  withdrawn, Discord messages in its channel are ignored, and `send_message` refuses to deliver
+  to it. Enabling it again reuses the conversation it already had.
+- **`recommendedParallelSubagents` is the per-project parallel recommendation** (default 2). It is
+  copied into the project record like `merge`, shown to the project agent in its prompt section
+  and `list_projects`, and the scheduler is told to brief at most that many subagents at once.
 - Work is tracked in GitHub Issues plus one shared GitHub Project, through the `gh` CLI
   (`github` tool: `issue_list`, `issue_view`, `issue_create`, `issue_comment`, `issue_close`,
   `issue_reopen`, `pr_list`, `pr_view`, `pr_create`, `pr_merge`, `project_add`, `project_status`,
@@ -100,10 +123,18 @@ Supervisor (root conversation)
   issue, `In Review` when the pull request is open, and `Done` when it is merged and closed.
   Nothing moves the board on its own — a task running is not a Status change.
 - **Parallelism is the default.** A project agent delegates through one code-mode script that
-  submits several `delegate` calls at once with `Promise.all`; the subagent conversations are
-  independent and run concurrently. `await tools.delegate(...)` one after another is sequential
-  and wrong when the work does not overlap. Investigation, implementation, and verification of
-  different issues run side by side — at least two subagents per project while there is work.
+  submits several `delegate` calls at once with `Promise.all`; each returns immediately, the
+  project answers and goes idle, and the subagent conversations run concurrently in the
+  background. Investigation, implementation, and verification of different issues run side by
+  side — at least two subagents per project while there is work, up to the project's
+  `recommendedParallelSubagents`. The supervisor sweep does not nudge a project that has live
+  background subagents.
+- **The global API concurrency cap is enforced, not just described.** `runtime.maxConcurrentRequests`
+  (default 8) limits how many model requests the whole swarm — supervisor, projects, and
+  subagents together — has in flight at once. `src/concurrency.ts` is a FIFO semaphore, and
+  `limitModels()` in `src/models.ts` wraps the harness's `Models` so every provider request
+  (`streamSimple`, `completeSimple`, deferred polls, codemode model tools) takes a slot and waits
+  its turn when all slots are busy instead of failing.
 - **After the first instruction the project agent runs on its own.** It picks the most valuable
   next change, briefs a subagent to do it in a Git worktree under a branch beside the project's
   checkout, checks the result and the pull request's state, merges it when green (if the project
@@ -118,10 +149,34 @@ Supervisor (root conversation)
 - A **breaking change** is announced in Discord before it lands; then the project decides and
   proceeds.
 
+## Skills
+
+- **Every agent is offered the skills of its own directory.** `src/skills.ts` renders a `<skills>`
+  prompt section listing each skill found under `.agents/skills` — name, description, and the
+  absolute path of its `SKILL.md` — for the supervisor the rand-swarm repository itself, for a
+  project agent and its subagents the project's checkout. The directory is hardcoded to
+  `.agents/skills` (no ancestor walk, no configuration), and it is scanned from the filesystem
+  rather than git, so a skill that is untracked or ignored still counts.
+- **Loading is progressive.** Only the routing lines are in the prompt; the model reads
+  `SKILL.md` with `read` when the task calls for it. A `SKILL.md` is a skill when its frontmatter
+  has a valid `name` (lowercase, hyphenated, ≤64 characters) and `description` (≤1024); malformed
+  files, skills without a description, and `disable-model-invocation: true` skills are skipped. A
+  directory holding a `SKILL.md` is a skill and is not searched further; name collisions keep the
+  first discovered.
+- **The section is rendered before every model request.** Pi Durable patches only what changed, so
+  a skill committed and merged later shows up on the next request at no prompt cost while the list
+  stays the same. The supervisor sees only rand-swarm's own `.agents/skills`; a subagent inherits
+  the project agent's working directory and therefore the project's skills.
+- **Subagents keep the checkout current.** Before creating its worktree a subagent runs
+  `git -C <checkout> fetch origin` and `git -C <checkout> pull --ff-only origin <base>` (falling
+  back to a worktree based on `origin/<base>` when the pull cannot fast-forward), so a merged skill
+  or code change reaches the next agent instead of staying on the remote.
+
 ## Failure handling
 
 - One model request: Pi Durable's built-in retry — 5 attempts, 240 s idle timeout, exponential
-  backoff from 2 s. Configured under `runtime` in `config.yaml`.
+  backoff from 2 s. Configured under `runtime` in `config.yaml`. The whole swarm's concurrent
+  model requests are capped by `runtime.maxConcurrentRequests` (FIFO queue, no failures).
 - When a run ends without an answer for a reason the swarm can act on (`model_error`,
   `no_model`, `interrupted`, `restart_limit`), it posts an `api_failure` notice to the
   conversation's Discord channel and **resumes the conversation after 5 minutes**, once it is
@@ -155,6 +210,9 @@ Supervisor (root conversation)
   `issue_resolved`, `pr_merged`, `issues_exhausted`, `security`, `breaking_change`,
   `api_failure`.
 - **Autonomous notices**: any agent may post anything else with `notify` (no `kind`).
+- **Agent messages can queue or steer.** `send_message` takes `whenBusy`: `followUp` (the default)
+  places the message after the recipient's current run answers; `steer` joins the run in flight at
+  its next tool round (the same delivery a person's Discord message gets).
 - Agent messages are not posted to Discord: `send_message` is a delivery into the recipient's
   conversation, and the recipient decides what a human needs to know.
 
@@ -169,6 +227,7 @@ systemd runs `swarm.sh start`; `swarm.sh` is the only entry point a human uses.
 ./swarm.sh status
 ./swarm.sh logs [lines]
 ./swarm.sh agents
+./swarm.sh monitor
 ```
 
 - `start` refuses to run a second copy (pid file, plus the lock inside `src/lock.ts`).
@@ -177,10 +236,12 @@ systemd runs `swarm.sh start`; `swarm.sh` is the only entry point a human uses.
 - `restart` is stop then start; the Harness resumes the work that was in flight.
 - Logs go to `data/swarm.log`.
 - `agents` prints the current agents — the supervisor, each project (with repo, merge flag and
-  directory), and every active subagent under the project that delegated it — with each one's
-  state (busy/idle), turns, queued input, and last failure. It reads the database through the
+  directory), and every active subagent labelled `<project>/<title>` directly under the project
+  that delegated it — with each one's state (busy/idle), turns, age since the current run woke
+  from idle (`-` when idle), queued input, current activity (tool name, `thinking`, or `waiting`),
+  and last failure. It reads the database through the
   storage layer's read calls, so it works while the swarm is running and never starts a second
-  writer.
+  writer. `monitor` is the same data as a one-second live frame sized for half a laptop screen.
 
 ## File layout
 
@@ -197,8 +258,10 @@ rand-swarm/
 │   ├── agents.ts              # Harness wiring, bootstrap, sweep, notices
 │   ├── codemode.ts            # code mode only: the one tool the model is offered
 │   ├── config.ts              # config.yaml loading and validation
+│   ├── concurrency.ts         # the global API request semaphore
 │   ├── discord.ts             # gateway + REST client, notices
 │   ├── list-agents.ts         # `swarm.sh agents`: the current agents and what they do
+│   ├── monitor.ts             # `swarm.sh monitor`: the live one-second frame
 │   ├── lock.ts                # one writer per database
 │   ├── models.ts              # models.json providers, keys from .env, no stored credentials
 │   ├── provision.ts           # how a project and a subagent conversation is configured

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Single management entry point for rand-swarm.
 #
-#   ./swarm.sh start | stop | restart | status | logs [lines] | agents | run
+#   ./swarm.sh start | stop | restart | status | logs [lines] | agents | monitor | run
 #
 # `run` stays in the foreground and writes no pid file: that is what systemd starts, so systemd
 # owns the process, its restart policy, and the stop signal.
@@ -110,6 +110,17 @@ agents() {
   "$NODE_BIN" "$HERE/src/list-agents.ts" "$HERE/config.yaml"
 }
 
+# A live, one-second view of the agents that fits half a laptop screen. Stays in the foreground
+# and writes no pid file; `q` quits, `p` pauses, `r` refreshes now. Without a TTY it prints one
+# frame and exits.
+monitor() {
+  if [[ ! -f "$HERE/config.yaml" ]]; then
+    echo "rand-swarm: no config.yaml; copy config.example.yaml to config.yaml first" >&2
+    return 1
+  fi
+  "$NODE_BIN" "$HERE/src/monitor.ts" "$HERE/config.yaml"
+}
+
 case "${1:-}" in
   start) start ;;
   stop) stop ;;
@@ -118,8 +129,9 @@ case "${1:-}" in
   status) status ;;
   logs) logs "${2:-80}" ;;
   agents) agents ;;
+  monitor) monitor ;;
   *)
-    echo "usage: $0 {start|stop|restart|status|logs [lines]|agents|run}" >&2
+    echo "usage: $0 {start|stop|restart|status|logs [lines]|agents|monitor|run}" >&2
     exit 2
     ;;
 esac

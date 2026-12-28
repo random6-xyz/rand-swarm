@@ -11,10 +11,108 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { CredentialStore } from "@earendil-works/pi-ai";
+import type { Release, Semaphore } from "./concurrency.ts";
 import type { AgentConfig, SwarmConfig } from "./config.ts";
 
 /** What `ModelRuntime.create` resolves to — pi-ai's `Models`, without importing it directly. */
 type Models = Awaited<ReturnType<typeof ModelRuntime.create>>;
+
+/** Methods of `Models` that reach the provider API; everything else is local lookup. */
+const REQUEST_METHODS = new Set([
+	"stream",
+	"streamSimple",
+	"complete",
+	"completeSimple",
+	"streamDeferred",
+	"fetchDeferred",
+	"generateImages",
+	"classify",
+]);
+
+/** Request methods that return an event stream synchronously instead of a promise. */
+const STREAM_METHODS = new Set(["stream", "streamSimple", "streamDeferred"]);
+
+/** The part of pi-ai's `AssistantMessageEventStream` the harness uses. */
+interface ModelStream {
+	[Symbol.asyncIterator](): AsyncIterator<unknown>;
+	result(): Promise<unknown>;
+}
+
+/**
+ * Wrap a model stream so the provider request does not start until a slot is free, and holds
+ * the slot until the stream ends. The stream is returned immediately: the harness iterates it
+ * and awaits `result()`, as it does with a real stream.
+ */
+function gatedStream(acquire: () => Promise<Release>, start: () => ModelStream): ModelStream {
+	let release: Release | undefined;
+	let starting: Promise<ModelStream> | undefined;
+	let released = false;
+
+	const releaseOnce = (): void => {
+		if (released) return;
+		released = true;
+		release?.();
+	};
+
+	const begin = (): Promise<ModelStream> => {
+		starting ??= acquire().then((free) => {
+			release = free;
+			try {
+				const stream = start();
+				// The request is over when the stream's final result settles, whatever the caller does.
+				void Promise.resolve(stream.result()).then(releaseOnce, releaseOnce);
+				return stream;
+			} catch (error) {
+				releaseOnce();
+				throw error;
+			}
+		});
+		return starting;
+	};
+
+	return {
+		async *[Symbol.asyncIterator]() {
+			const stream = await begin();
+			try {
+				for await (const event of stream) yield event;
+			} finally {
+				// Iteration ending means the stream is done; a caller that stops early also frees the slot.
+				releaseOnce();
+			}
+		},
+		async result() {
+			const stream = await begin();
+			return stream.result();
+		},
+	};
+}
+
+/**
+ * Apply the global API concurrency cap to a `Models` object. Every provider request the Harness
+ * makes — generations, compaction, deferred polls, codemode's model tools — takes a slot from
+ * the semaphore and waits when all slots are busy.
+ */
+export function limitModels(models: Models, semaphore: Semaphore): Models {
+	const acquire = (): Promise<Release> => semaphore.acquire();
+	return new Proxy(models, {
+		get(target, property, receiver) {
+			const value = Reflect.get(target, property, receiver);
+			if (typeof value !== "function" || typeof property !== "string" || !REQUEST_METHODS.has(property)) return value;
+			if (STREAM_METHODS.has(property)) {
+				return (...args: unknown[]): ModelStream =>
+					gatedStream(acquire, () => (value as (...a: unknown[]) => ModelStream).apply(target, args));
+			}
+			return async (...args: unknown[]) => {
+				const release = await acquire();
+				try {
+					return await (value as (...a: unknown[]) => Promise<unknown>).apply(target, args);
+				} finally {
+					release();
+				}
+			};
+		},
+	}) as Models;
+}
 
 export interface ModelBundle {
 	models: Models;

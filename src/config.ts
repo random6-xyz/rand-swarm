@@ -15,14 +15,38 @@ export interface AgentConfig {
 	maxTurns?: number;
 }
 
+/** Compaction thresholds of one model, as percentages of its `contextWindow` in models.json. */
+export interface ModelCompactionConfig {
+	/** Blocking threshold: the next request waits for a compaction above this share of the window. */
+	compactAtPercent?: number;
+	/** Background compaction starts here; 0 disables it. Absent: Pi Durable's default 32768 tokens below. */
+	backgroundAtPercent?: number;
+	/** Recent context a summary keeps verbatim. Absent: Pi Durable's default 20000 tokens. */
+	keepRecentPercent?: number;
+}
+
+/** Built-in percentage presets, named after the work they favor. */
+export type CompactionProfile = "cost" | "balanced" | "long";
+
+export interface CompactionConfig {
+	/** Preset applied to every model in models.json; a model entry overrides it field by field. */
+	profile?: CompactionProfile;
+	/** Per-model compaction settings, keyed by the exact `"provider/modelId"`. */
+	models: Record<string, ModelCompactionConfig>;
+}
+
 export interface ProjectConfig {
 	id: string;
 	name: string;
 	repo: string;
 	path: string;
 	baseBranch: string;
+	/** Whether the project is active. A disabled project runs nothing and gets no agent. */
+	enabled: boolean;
 	/** Whether the project's agent may merge pull requests into baseBranch. */
 	merge: boolean;
+	/** How many subagents the project's scheduler is advised to run at once. */
+	recommendedParallelSubagents: number;
 	projectOwner?: string;
 	projectNumber?: number;
 	channelId?: string;
@@ -61,7 +85,11 @@ export interface SwarmConfig {
 		failureBackoffMs: number;
 		/** Idle pulse of the supervisor loop; 0 disables it. */
 		sweepIntervalMs: number;
+		/** Most model (API) requests in flight at once across the whole swarm. */
+		maxConcurrentRequests: number;
 	};
+	/** Per-model compaction thresholds as percentages of the model's context window. */
+	compaction: CompactionConfig;
 	/** Provider and model definitions: rand-swarm's own models.json, never the Pi agent's. */
 	modelsPath: string;
 }
@@ -119,6 +147,15 @@ function boolean(source: Mapping, path: string, fallback: boolean): boolean {
 	return value;
 }
 
+function positiveInt(source: Mapping, path: string, fallback: number): number {
+	const value = get(source, path);
+	if (value === undefined || value === null) return fallback;
+	if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+		fail(`config: "${path}" must be an integer of 1 or more`);
+	}
+	return value;
+}
+
 function agent(source: Mapping, name: string, defaults: { provider?: string; model?: string }): AgentConfig {
 	const base = `agents.${name}`;
 	const provider = optional(source, `${base}.provider`) ?? defaults.provider;
@@ -136,6 +173,57 @@ function agent(source: Mapping, name: string, defaults: { provider?: string; mod
 			fail(`config: "${base}.maxTurns" must be an integer of 1 or more`);
 		}
 		result.maxTurns = maxTurnsRaw;
+	}
+	return result;
+}
+
+/** A percentage: `0` to `100` when zero is allowed, otherwise above 0 and at most 100. */
+function percentOf(value: unknown, path: string, allowZero: boolean): number {
+	const ok = typeof value === "number" && Number.isFinite(value) && value <= 100 && (allowZero ? value >= 0 : value > 0);
+	if (!ok) fail(`config: "${path}" must be a number ${allowZero ? "of 0 to 100" : "above 0 and at most 100"}`);
+	return value as number;
+}
+
+function compaction(source: Mapping): CompactionConfig {
+	const raw = source.compaction;
+	if (raw === undefined || raw === null) return { models: {} };
+	if (!isMapping(raw)) fail(`config: "compaction" must be a mapping`);
+	for (const key of Object.keys(raw)) {
+		if (key !== "models" && key !== "profile") {
+			fail(`config: "compaction.${key}" is not a setting (use profile or models)`);
+		}
+	}
+	const result: CompactionConfig = { models: {} };
+	const profile = optional(raw, "profile");
+	if (profile !== undefined) {
+		if (profile !== "cost" && profile !== "balanced" && profile !== "long") {
+			fail(`config: "compaction.profile" must be one of cost, balanced, long`);
+		}
+		result.profile = profile;
+	}
+	const rawModels = raw.models;
+	if (rawModels === undefined || rawModels === null) return result;
+	if (!isMapping(rawModels)) fail(`config: "compaction.models" must be a mapping keyed by "provider/modelId"`);
+	for (const [key, value] of Object.entries(rawModels)) {
+		const base = `compaction.models.${key}`;
+		if (!/^[^\s/]+\/[^\s/]+$/.test(key)) fail(`config: "${base}" must be keyed by "provider/modelId"`);
+		if (!isMapping(value)) fail(`config: "${base}" must be a mapping`);
+		for (const field of Object.keys(value)) {
+			if (field !== "compactAtPercent" && field !== "backgroundAtPercent" && field !== "keepRecentPercent") {
+				fail(`config: "${base}.${field}" is not a setting (use compactAtPercent, backgroundAtPercent or keepRecentPercent)`);
+			}
+		}
+		const entry: ModelCompactionConfig = {};
+		if (value.compactAtPercent !== undefined && value.compactAtPercent !== null) {
+			entry.compactAtPercent = percentOf(value.compactAtPercent, `${base}.compactAtPercent`, false);
+		}
+		if (value.backgroundAtPercent !== undefined && value.backgroundAtPercent !== null) {
+			entry.backgroundAtPercent = percentOf(value.backgroundAtPercent, `${base}.backgroundAtPercent`, true);
+		}
+		if (value.keepRecentPercent !== undefined && value.keepRecentPercent !== null) {
+			entry.keepRecentPercent = percentOf(value.keepRecentPercent, `${base}.keepRecentPercent`, true);
+		}
+		result.models[key] = entry;
 	}
 	return result;
 }
@@ -167,7 +255,9 @@ function projects(source: Mapping, baseDir: string, baseBranch: string): Project
 			repo,
 			path,
 			baseBranch: optional(scope, "entry.baseBranch") ?? baseBranch,
+			enabled: boolean(scope, "entry.enabled", true),
 			merge: boolean(scope, "entry.merge", true),
+			recommendedParallelSubagents: positiveInt(scope, "entry.recommendedParallelSubagents", 2),
 			projectOwner: optional(scope, "entry.projectOwner"),
 			...(numberText !== undefined ? { projectNumber: Number(numberText) } : {}),
 			channelId: optional(scope, "entry.channelId"),
@@ -264,7 +354,9 @@ export function loadConfig(explicit?: string): SwarmConfig {
 			retryBaseDelayMs: number(parsed, "runtime.retryBaseDelayMs", 2_000),
 			failureBackoffMs: number(parsed, "runtime.failureBackoffMs", 300_000),
 			sweepIntervalMs: number(parsed, "runtime.sweepIntervalMs", 900_000),
+			maxConcurrentRequests: positiveInt(parsed, "runtime.maxConcurrentRequests", 8),
 		},
+		compaction: compaction(parsed),
 		modelsPath,
 	};
 
