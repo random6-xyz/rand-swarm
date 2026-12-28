@@ -15,7 +15,7 @@ import { createModels, limitModels } from "../src/models.ts";
 import { formatNotice, splitMessage } from "../src/discord.ts";
 import { entryTimestamp, formatAgents, formatAge, formatTokens, rowLabel, truncate, type AgentReport } from "../src/list-agents.ts";
 import { renderMonitor } from "../src/monitor.ts";
-import { TITLE_MAX, closingIssueUrls, deriveTitle, issueUrl, normalizeTitle } from "../src/tools.ts";
+import { TITLE_MAX, boardItemStatus, closingIssueUrls, deriveTitle, issueUrl, normalizeTitle } from "../src/tools.ts";
 import { acquireLock } from "../src/lock.ts";
 
 /** Write a config file to a scratch directory and return its path. */
@@ -587,3 +587,18 @@ function fakeModels(windows: Record<string, number>) {
 		getModels: () => entries,
 	};
 }
+
+test("board items: Status is read from gh's top-level status or fieldValues", () => {
+	assert.equal(boardItemStatus({ status: "In Progress" }), "In Progress");
+	assert.equal(boardItemStatus({ status: { name: "Done" } }), "Done");
+	assert.equal(
+		boardItemStatus({ fieldValues: [{ field: { name: "Status" }, name: "In Review" }] }),
+		"In Review",
+	);
+	assert.equal(
+		boardItemStatus({ fieldValues: [{ field: { name: "Status" }, value: { name: "Todo" } }] }),
+		"Todo",
+	);
+	assert.equal(boardItemStatus({ fieldValues: [{ field: { name: "Priority" }, name: "High" }] }), undefined);
+	assert.equal(boardItemStatus({}), undefined);
+});

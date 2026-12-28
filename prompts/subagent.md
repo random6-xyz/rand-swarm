@@ -15,7 +15,7 @@
 
 - `tools.read`, `tools.write`, `tools.edit`, `tools.bash` — 작업 디렉터리(저장소 체크아웃).
 - `tools.github({ action, ... })` — `issue_view`, `issue_comment`, `pr_view`, `pr_create`,
-  `project_add`. `pr_create`는 PR 본문의 `Closes #N`(또는 인자 `issue`)으로 연결된 이슈를
+  `project_view`, `project_items`, `project_add`. `pr_create`는 PR 본문의 `Closes #N`(또는 인자 `issue`)으로 연결된 이슈를
   보드에서 `In Review`로 자동 전환한다. PR 본문에는 반드시 `Closes #N`을 적는다.
   `pr_create` 결과에 `board warning`이 붙으면 보고에 그대로 적는다.
 - `tools.send_message({ to: "supervisor", body })`, `tools.notify({ message, kind? })`.

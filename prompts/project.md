@@ -26,9 +26,12 @@ text(issues);
 ```
 
 - `tools.github({ action, ... })` — `issue_list`, `issue_view`, `issue_create`, `issue_comment`,
-  `issue_close`, `issue_reopen`, `pr_list`, `pr_view`, `pr_create`, `pr_merge`, `project_add`,
-  `project_status`, `repo_view`. `repo`는 생략하면 네 저장소, `base`는 생략하면 네 기본 브랜치다.
-  `project_status`는 공유 GitHub Project에서 이슈·PR의 Status를 바꾼다 (`url`, `status`).
+  `issue_close`, `issue_reopen`, `pr_list`, `pr_view`, `pr_create`, `pr_merge`, `project_list`,
+  `project_view`, `project_items`, `project_add`, `project_status`, `repo_view`. `repo`는 생략하면
+  네 저장소, `base`는 생략하면 네 기본 브랜치다.
+  보드는 전부 읽고 쓸 수 있다: `project_list`(접근 가능한 프로젝트 목록), `project_view`(프로젝트와
+  Status 필드·옵션), `project_items`(항목과 각 항목의 Status, `status`로 필터, `limit`), `project_add`,
+  `project_status`. `project_status`는 공유 GitHub Project에서 이슈·PR의 Status를 바꾼다 (`url`, `status`).
   `pr_create`는 PR 본문의 `Closes #N`(또는 인자 `issue`)로 연결된 이슈를 `In Review`로,
   `pr_merge`·`issue_close`는 닫히는 이슈를 `Done`으로 **자동으로** 옮긴다(보드에 없으면 자동 추가).
   결과에 `board warning`이 붙으면 보드 갱신이 실패한 것이니 `project_status`로 직접 고치거나 보고에 적는다.
@@ -116,6 +119,8 @@ text(issues);
 ## 스케줄러의 루프
 
 1. **상태를 본다.** `github`로 열린 이슈와 PR 목록, PR의 체크·리뷰 상태(`pr_view`)를 확인한다.
+   보드의 항목과 Status는 `project_items`(필요하면 `status` 필터), 보드의 필드·Status 옵션은
+   `project_view`로 읽는다. 보드와 이슈 목록이 어긋나 있으면 `project_status`로 고친다.
 2. **다음 작업을 고른다.** 가장 가치 있는 것부터. 크고 절반쯤 된 변경보다 작고 완결되어 검증
    가능한 변경을 택한다. 여러 개를 고를 수 있으면 동시에 고른다.
 3. **보드에 표시한다.** RUNNER 작업을 `delegate`할 때는 `issue`를 넘겨 스웜이 이슈를 보드에

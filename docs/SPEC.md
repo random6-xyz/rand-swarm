@@ -115,10 +115,13 @@ Supervisor (root conversation)
   and `list_projects`, and the scheduler is told to brief at most that many subagents at once.
 - Work is tracked in GitHub Issues plus one shared GitHub Project, through the `gh` CLI
   (`github` tool: `issue_list`, `issue_view`, `issue_create`, `issue_comment`, `issue_close`,
-  `issue_reopen`, `pr_list`, `pr_view`, `pr_create`, `pr_merge`, `project_add`, `project_status`,
-  `repo_view`). `project_status` moves an item's Status field (`Todo`, `In Progress`,
-  `In Review`, `Done` — whatever the board's Status options are); `project_add` only adds an
-  item, which lands in `Todo`.
+  `issue_reopen`, `pr_list`, `pr_view`, `pr_create`, `pr_merge`, `project_list`, `project_view`,
+  `project_items`, `project_add`, `project_status`, `repo_view`). `project_list` lists the
+  accessible projects, `project_view` returns a project with its fields and Status options, and
+  `project_items` returns the items with their Status (`status` filters by Status, `limit` caps
+  rows); all three are read-only and default to the project's own board. `project_status` moves
+  an item's Status field (`Todo`, `In Progress`, `In Review`, `Done` — whatever the board's Status
+  options are); `project_add` only adds an item, which lands in `Todo`.
 - **The board's Status follows the work, enforced by code.** A project's
   `delegate({ title, task, issue })` puts the issue on the board if it is not there yet and moves
   it to `In Progress` before the subagent starts; the title convention `issue #N` infers the

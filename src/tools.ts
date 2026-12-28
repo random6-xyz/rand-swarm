@@ -166,12 +166,24 @@ const GITHUB_ACTIONS = [
 	"pr_view",
 	"pr_create",
 	"pr_merge",
+	"project_list",
+	"project_view",
+	"project_items",
 	"project_add",
 	"project_status",
 	"repo_view",
 ] as const;
 
 type GithubAction = (typeof GITHUB_ACTIONS)[number];
+
+/** Actions that work on the shared GitHub Project instead of a repository. */
+const PROJECT_ACTIONS: readonly GithubAction[] = [
+	"project_list",
+	"project_view",
+	"project_items",
+	"project_add",
+	"project_status",
+];
 
 interface GithubArgs {
 	action: GithubAction;
@@ -253,7 +265,7 @@ export function createSwarmExtension(options: SwarmToolsOptions) {
 	const github = defineTool({
 		name: "github",
 		description:
-			"Work with GitHub through the `gh` CLI: list, read, create, comment on, close, and reopen issues; list, read, create, and squash-merge pull requests; add an issue to the shared GitHub Project (`project_add`) and move its Status (`project_status`, e.g. Todo, In Progress, In Review, Done). `pr_create` moves linked issues (`Closes #N` in the body or explicit `issue`) to In Review, and `pr_merge`/`issue_close` move them to Done. `repo` is `owner/name` and defaults to the calling project's repository. `pr_merge` is refused for a project whose config has merge: false.",
+			"Work with GitHub through the `gh` CLI: list, read, create, comment on, close, and reopen issues; list, read, create, and squash-merge pull requests; read the shared GitHub Project (`project_list`, `project_view` with its fields and Status options, `project_items` with each item's Status), add an issue to it (`project_add`), and move an item's Status (`project_status`, e.g. Todo, In Progress, In Review, Done). `pr_create` moves linked issues (`Closes #N` in the body or explicit `issue`) to In Review, and `pr_merge`/`issue_close` move them to Done. `repo` is `owner/name` and defaults to the calling project's repository. `pr_merge` is refused for a project whose config has merge: false.",
 		parameters: obj({
 			action: str({ description: `One of: ${GITHUB_ACTIONS.join(", ")}.` }),
 			repo: opt(str({ description: "Repository as owner/name. Defaults to the calling project's repository." })),
@@ -264,11 +276,11 @@ export function createSwarmExtension(options: SwarmToolsOptions) {
 			head: opt(str({ description: "Source branch for pr_create." })),
 			base: opt(str({ description: "Target branch for pr_create; defaults to the project's base branch." })),
 			state: opt(str({ description: "Filter for issue_list or pr_list: open (default), closed, or all." })),
-			limit: opt(int({ description: "Maximum rows for a list action (default 30)." })),
+			limit: opt(int({ description: "Maximum rows for a list action (default 30; project_items defaults to 100, at most 1000)." })),
 			projectOwner: opt(str({ description: "Owner of the shared GitHub Project." })),
 			projectNumber: opt(int({ description: "Number of the shared GitHub Project." })),
 			url: opt(str({ description: "Issue or pull request URL for project_add or project_status." })),
-			status: opt(str({ description: "Status option to set with project_status, e.g. \"In Progress\" or \"In Review\"." })),
+			status: opt(str({ description: "Status option to set with project_status, e.g. \"In Progress\" or \"In Review\"; also filters project_items by Status when given." })),
 			issue: opt(int({ description: "Issue number linked to pr_create, pr_merge, or issue_close for the automatic board status change. pr_create/pr_merge also read closing keywords from the PR body." })),
 			draft: opt(bool({ description: "Open the pull request as a draft." })),
 		}),
@@ -850,7 +862,7 @@ async function runGithub(
 	config: SwarmConfig,
 	log: (message: string) => void,
 ): Promise<string> {
-	const needsRepo = args.action !== "project_add";
+	const needsRepo = !PROJECT_ACTIONS.includes(args.action);
 	if (needsRepo && !repo) throw new Error("This action needs `repo` as owner/name.");
 	const repoArgs = repo ? ["--repo", repo] : [];
 	const cwd = project?.path;
@@ -877,7 +889,20 @@ async function runGithub(
 			if (!args.title) throw new Error("issue_create needs `title`.");
 			const cliArgs = ["issue", "create", ...repoArgs, "--title", args.title, "--body-file", "-"];
 			if (args.labels) cliArgs.push("--label", args.labels);
-			return (await runCommand("gh", cliArgs, { cwd, input: args.body ?? "" })).trim();
+			const created = (await runCommand("gh", cliArgs, { cwd, input: args.body ?? "" })).trim();
+			// Every issue the swarm opens belongs on the shared board: add it now, idempotently (a
+			// GitHub auto-add workflow may already have put it there). A board failure is a warning,
+			// not an error — the issue itself exists.
+			const target = boardTargetFor(project, config);
+			if (!target) return created;
+			try {
+				await ensureBoardItem(target.owner, target.number, created, cwd);
+				return `${created}\nAdded to project ${target.owner}/${target.number}.`;
+			} catch (error) {
+				const warning = `board warning (issue_create): ${(error as Error).message}`;
+				log(warning);
+				return `${created}\n${warning}`;
+			}
 		}
 		case "issue_comment":
 			requireNumber(args, "issue_comment");
@@ -986,6 +1011,48 @@ async function runGithub(
 			const note = await applyStatusToIssues(config, project, urls, "done", cwd, log, "pr_merge");
 			return `Merged pull request #${args.number}.${note}`;
 		}
+		case "project_list": {
+			const owner = args.projectOwner ?? project?.projectOwner ?? config.github.projectOwner;
+			if (!owner) throw new Error("project_list needs `projectOwner` (or github.projectOwner in config.yaml).");
+			return asText(
+				JSON.parse(
+					await runCommand(
+						"gh",
+						["project", "list", "--owner", owner, "--format", "json", "--limit", String(args.limit ?? 30)],
+						{ cwd },
+					),
+				),
+			);
+		}
+		case "project_view": {
+			const { owner, number } = projectTarget(args, project, config);
+			const view = JSON.parse(
+				await runCommand("gh", ["project", "view", String(number), "--owner", owner, "--format", "json"], { cwd }),
+			) as Record<string, unknown>;
+			const fields = JSON.parse(
+				await runCommand(
+					"gh",
+					["project", "field-list", String(number), "--owner", owner, "--format", "json", "--limit", "100"],
+					{ cwd },
+				),
+			) as { fields?: unknown[] };
+			return asText({ ...view, fields: fields.fields ?? [] });
+		}
+		case "project_items": {
+			const { owner, number } = projectTarget(args, project, config);
+			const limit = Math.min(Math.max(args.limit ?? 100, 1), 1000);
+			const list = JSON.parse(
+				await runCommand(
+					"gh",
+					["project", "item-list", String(number), "--owner", owner, "--format", "json", "--limit", String(limit)],
+					{ cwd },
+				),
+			) as { items?: BoardItem[]; totalCount?: number };
+			const items = Array.isArray(list.items) ? list.items : [];
+			const wanted = args.status?.trim().toLowerCase();
+			const filtered = wanted ? items.filter((item) => boardItemStatus(item)?.trim().toLowerCase() === wanted) : items;
+			return asText({ ...list, items: filtered, shownCount: filtered.length });
+		}
 		case "project_add": {
 			if (!args.url) throw new Error("project_add needs `url`.");
 			const { owner, number } = projectTarget(args, project, config);
@@ -1003,6 +1070,29 @@ async function runGithub(
 		default:
 			throw new Error(`Unsupported action "${String(args.action)}".`);
 	}
+}
+
+/** One item as `gh project item-list --format json` renders it (shape varies by gh version). */
+export interface BoardItem {
+	id?: string;
+	title?: string;
+	status?: string | { name?: string };
+	fieldValues?: { field?: { name?: string }; name?: string; value?: unknown }[];
+}
+
+/** The Status of a board item, across the shapes `gh project item-list` has used. */
+export function boardItemStatus(item: BoardItem): string | undefined {
+	if (typeof item.status === "string") return item.status;
+	if (item.status && typeof item.status === "object" && typeof item.status.name === "string") return item.status.name;
+	const entry = item.fieldValues?.find((candidate) => candidate.field?.name?.trim().toLowerCase() === "status");
+	if (!entry) return undefined;
+	if (typeof entry.name === "string") return entry.name;
+	const value = entry.value;
+	if (typeof value === "string") return value;
+	if (value && typeof value === "object" && typeof (value as { name?: unknown }).name === "string") {
+		return (value as { name: string }).name;
+	}
+	return undefined;
 }
 
 /** The shared GitHub Project an action targets: explicit arguments, else the project, else config. */
