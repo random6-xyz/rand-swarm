@@ -115,7 +115,9 @@ export function runCommand(
 			if (code === 0) resolve(stdout);
 			else {
 				const detail = (stderr || stdout).trim().slice(-1_500);
-				reject(new CommandError(`${command} ${args.join(" ")} exited ${code}: ${detail}`, code ?? 1, stderr));
+				const rateLimited = /api rate limit|rate limit already exceeded|secondary rate limit/i.test(detail);
+				const note = rateLimited ? " [GitHub API rate limit reached; wait for the window to reset]" : "";
+				reject(new CommandError(`${command} ${args.join(" ")} exited ${code}: ${detail}${note}`, code ?? 1, stderr));
 			}
 		});
 		child.stdin.on("error", () => undefined);
@@ -276,7 +278,7 @@ export function createSwarmExtension(options: SwarmToolsOptions) {
 			head: opt(str({ description: "Source branch for pr_create." })),
 			base: opt(str({ description: "Target branch for pr_create; defaults to the project's base branch." })),
 			state: opt(str({ description: "Filter for issue_list or pr_list: open (default), closed, or all." })),
-			limit: opt(int({ description: "Maximum rows for a list action (default 30; project_items defaults to 100, at most 1000)." })),
+			limit: opt(int({ description: "Maximum rows for a list action (default 30; project_items defaults to 30, at most 1000)." })),
 			projectOwner: opt(str({ description: "Owner of the shared GitHub Project." })),
 			projectNumber: opt(int({ description: "Number of the shared GitHub Project." })),
 			url: opt(str({ description: "Issue or pull request URL for project_add or project_status." })),
@@ -987,7 +989,7 @@ async function runGithub(
 									"api",
 									"graphql",
 									"-f",
-									'query($url: URI!) { resource(url: $url) { ... on PullRequest { closingIssuesReferences(first: 20) { nodes { url number } } } } }',
+									`query=query($url: URI!) { resource(url: $url) { ... on PullRequest { closingIssuesReferences(first: 20) { nodes { url number } } } } }`,
 									"-F",
 									`url=${view.url}`,
 								],
@@ -1040,7 +1042,7 @@ async function runGithub(
 		}
 		case "project_items": {
 			const { owner, number } = projectTarget(args, project, config);
-			const limit = Math.min(Math.max(args.limit ?? 100, 1), 1000);
+			const limit = Math.min(Math.max(args.limit ?? 30, 1), 1000);
 			const list = JSON.parse(
 				await runCommand(
 					"gh",
@@ -1057,6 +1059,7 @@ async function runGithub(
 			if (!args.url) throw new Error("project_add needs `url`.");
 			const { owner, number } = projectTarget(args, project, config);
 			await runCommand("gh", ["project", "item-add", String(number), "--owner", owner, "--url", args.url], { cwd });
+			boardItemCache.delete(boardItemKey(owner, number, args.url));
 			return `Added ${args.url} to project ${owner}/${number}.`;
 		}
 		case "project_status": {
@@ -1153,12 +1156,6 @@ async function applyStatusToIssues(
 	return lines.length > 0 ? `\n${lines.join("\n")}` : "";
 }
 
-/** Normalize an issue/PR URL for comparison: scheme, host, trailing slash, case. */
-function sameUrl(a: string, b: string): boolean {
-	const clean = (value: string): string => value.trim().replace(/\/$/, "").toLowerCase();
-	return clean(a) === clean(b);
-}
-
 interface BoardMeta {
 	projectId: string;
 	fieldId: string;
@@ -1168,19 +1165,33 @@ interface BoardMeta {
 const BOARD_META_TTL_MS = 10 * 60_000;
 const boardMetaCache = new Map<string, { at: number; meta: BoardMeta }>();
 
+/**
+ * One GraphQL query for the project id and its Status field/options. The `gh project view` and
+ * `gh project field-list` commands would each resolve the owner type with an extra request, and
+ * GraphQL points are the scarce resource here.
+ */
+const BOARD_META_QUERY = `query($login: String!, $number: Int!) { repositoryOwner(login: $login) { ... on ProjectV2Owner { projectV2(number: $number) { id field(name: "Status") { ... on ProjectV2SingleSelectField { id options { id name } } } } } } }`;
+
 /** Resolve the project id and Status field/options, cached briefly to keep transitions fast. */
 async function boardMeta(owner: string, number: number, cwd: string | undefined): Promise<BoardMeta> {
 	const key = `${owner}/${number}`;
 	const cached = boardMetaCache.get(key);
 	if (cached && Date.now() - cached.at < BOARD_META_TTL_MS) return cached.meta;
-	const project = JSON.parse(await runCommand("gh", ["project", "view", String(number), "--owner", owner, "--format", "json"], { cwd })) as {
-		id?: string;
+	const raw = await runCommand(
+		"gh",
+		["api", "graphql", "-f", `query=${BOARD_META_QUERY}`, "-F", `login=${owner}`, "-F", `number=${number}`],
+		{ cwd },
+	);
+	const parsed = JSON.parse(raw) as {
+		data?: {
+			repositoryOwner?: {
+				projectV2?: { id?: string; field?: { id?: string; options?: { id?: string; name?: string }[] } };
+			};
+		};
 	};
-	if (!project.id) throw new Error(`gh project view returned no project id for ${owner}/${number}.`);
-	const fields = JSON.parse(
-		await runCommand("gh", ["project", "field-list", String(number), "--owner", owner, "--format", "json", "--limit", "100"], { cwd }),
-	) as { fields?: { id?: string; name?: string; options?: { id?: string; name?: string }[] }[] };
-	const field = fields.fields?.find((candidate) => candidate.name?.trim().toLowerCase() === "status");
+	const project = parsed.data?.repositoryOwner?.projectV2;
+	if (!project?.id) throw new Error(`project ${owner}/${number} was not found or is not visible.`);
+	const field = project.field;
 	if (!field?.id) throw new Error(`project ${owner}/${number} has no Status field.`);
 	const meta: BoardMeta = {
 		projectId: project.id,
@@ -1193,36 +1204,82 @@ async function boardMeta(owner: string, number: number, cwd: string | undefined)
 	return meta;
 }
 
-async function findBoardItemId(
+/** A board item as the URL query below returns it. */
+export interface BoardItemRef {
+	id: string;
+	status?: string;
+}
+
+/** The project's item for one issue/PR URL, picked out of the URL query's response. */
+export function selectBoardItem(
+	response: unknown,
+	projectId: string,
+): BoardItemRef | undefined {
+	const nodes = (response as {
+		data?: {
+			resource?: {
+				projectItems?: {
+					nodes?: { id?: string; project?: { id?: string }; fieldValueByName?: { name?: string } | null }[];
+				};
+			};
+		};
+	})?.data?.resource?.projectItems?.nodes;
+	const node = (nodes ?? []).find((candidate) => typeof candidate.id === "string" && candidate.project?.id === projectId);
+	if (!node?.id) return undefined;
+	const status = node.fieldValueByName?.name;
+	return { id: node.id, ...(typeof status === "string" ? { status } : {}) };
+}
+
+/**
+ * One small query for the item an issue or PR has on a project: by URL, filtered to the project,
+ * with its current Status. This replaces `gh project item-list --limit 1000`, whose full-board
+ * scan cost hundreds of GraphQL points on every transition.
+ */
+const BOARD_ITEM_QUERY = `query($url: URI!) { resource(url: $url) { ... on Issue { projectItems(first: 50) { nodes { id project { id } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } ... on PullRequest { projectItems(first: 50) { nodes { id project { id } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } }`;
+
+const BOARD_ITEM_TTL_MS = 60_000;
+const boardItemCache = new Map<string, { at: number; item: BoardItemRef | undefined }>();
+
+function boardItemKey(owner: string, number: number, url: string): string {
+	return `${owner}/${number}:${url.trim().replace(/\/$/, "").toLowerCase()}`;
+}
+
+async function findBoardItem(
 	owner: string,
 	number: number,
 	url: string,
 	cwd: string | undefined,
-): Promise<string | undefined> {
-	const items = JSON.parse(
-		await runCommand("gh", ["project", "item-list", String(number), "--owner", owner, "--format", "json", "--limit", "1000"], { cwd }),
-	) as { items?: { id?: string; content?: { url?: string } }[] };
-	return items.items?.find((candidate) => candidate.content?.url !== undefined && sameUrl(candidate.content.url, url))?.id;
+): Promise<BoardItemRef | undefined> {
+	const key = boardItemKey(owner, number, url);
+	const cached = boardItemCache.get(key);
+	if (cached && Date.now() - cached.at < BOARD_ITEM_TTL_MS) return cached.item;
+	const meta = await boardMeta(owner, number, cwd);
+	const raw = await runCommand("gh", ["api", "graphql", "-f", `query=${BOARD_ITEM_QUERY}`, "-F", `url=${url}`], { cwd });
+	const item = selectBoardItem(JSON.parse(raw), meta.projectId);
+	boardItemCache.set(key, { at: Date.now(), item });
+	return item;
 }
 
 /** Add the issue to the board when it is missing and return its item id. */
 async function ensureBoardItem(owner: string, number: number, url: string, cwd: string | undefined): Promise<string> {
-	let id = await findBoardItemId(owner, number, url, cwd);
-	if (id) return id;
+	const found = await findBoardItem(owner, number, url, cwd);
+	if (found) return found.id;
 	await runCommand("gh", ["project", "item-add", String(number), "--owner", owner, "--url", url], { cwd });
-	for (let attempt = 0; attempt < 2 && !id; attempt++) {
+	boardItemCache.delete(boardItemKey(owner, number, url));
+	for (let attempt = 0; attempt < 2; attempt++) {
 		if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 300));
-		id = await findBoardItemId(owner, number, url, cwd);
+		const item = await findBoardItem(owner, number, url, cwd);
+		if (item) return item.id;
 	}
-	if (!id) throw new Error(`${url} was added to project ${owner}/${number} but its item id could not be found.`);
-	return id;
+	throw new Error(`${url} was added to project ${owner}/${number} but its item id could not be found.`);
 }
 
 /**
  * Move an issue or pull request on the shared GitHub Project to a Status option. `gh project
- * item-edit` wants four GraphQL ids, so this resolves them the way the gh docs describe: the
- * project id from `project view`, the Status field and option ids from `field-list`, and the
- * item id from `item-list` by the issue's URL. `addIfMissing` puts an issue on the board first.
+ * item-edit` wants four GraphQL ids: the project id and Status field/options come from one small
+ * query (`boardMeta`, cached), and the item id and its current Status from one query by URL
+ * (`findBoardItem`, cached). `addIfMissing` puts an issue on the board first; an item already in
+ * the target Status is left alone.
  */
 async function setProjectStatus(
 	owner: string,
@@ -1238,8 +1295,17 @@ async function setProjectStatus(
 		const known = meta.options.map((candidate) => candidate.name).join(", ");
 		throw new Error(`project ${owner}/${number} has no Status "${status}" (available: ${known}).`);
 	}
-	const itemId = options.addIfMissing ? await ensureBoardItem(owner, number, url, cwd) : await findBoardItemId(owner, number, url, cwd);
-	if (!itemId) throw new Error(`${url} is not on project ${owner}/${number}; add it with project_add first.`);
+	let itemId: string;
+	if (options.addIfMissing) {
+		itemId = await ensureBoardItem(owner, number, url, cwd);
+	} else {
+		const item = await findBoardItem(owner, number, url, cwd);
+		if (!item) throw new Error(`${url} is not on project ${owner}/${number}; add it with project_add first.`);
+		if (item.status?.trim().toLowerCase() === option.name.trim().toLowerCase()) {
+			return `${url} is already "${option.name}" on project ${owner}/${number}.`;
+		}
+		itemId = item.id;
+	}
 	await runCommand(
 		"gh",
 		[
@@ -1256,6 +1322,7 @@ async function setProjectStatus(
 		],
 		{ cwd },
 	);
+	boardItemCache.set(boardItemKey(owner, number, url), { at: Date.now(), item: { id: itemId, status: option.name } });
 	return `Set ${url} to "${option.name}" on project ${owner}/${number}.`;
 }
 

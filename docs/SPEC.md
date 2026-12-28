@@ -121,7 +121,10 @@ Supervisor (root conversation)
   `project_items` returns the items with their Status (`status` filters by Status, `limit` caps
   rows); all three are read-only and default to the project's own board. `project_status` moves
   an item's Status field (`Todo`, `In Progress`, `In Review`, `Done` — whatever the board's Status
-  options are); `project_add` only adds an item, which lands in `Todo`.
+  options are); `project_add` only adds an item, which lands in `Todo`. Transitions resolve the
+  project's Status field and the item for an issue or PR URL with small GraphQL queries (cached
+  briefly, and skipped when the item is already in the target Status) instead of scanning the whole
+  board with `gh project item-list`.
 - **The board's Status follows the work, enforced by code.** A project's
   `delegate({ title, task, issue })` puts the issue on the board if it is not there yet and moves
   it to `In Progress` before the subagent starts; the title convention `issue #N` infers the

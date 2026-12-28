@@ -15,7 +15,7 @@ import { createModels, limitModels } from "../src/models.ts";
 import { formatNotice, splitMessage } from "../src/discord.ts";
 import { entryTimestamp, formatAgents, formatAge, formatTokens, rowLabel, truncate, type AgentReport } from "../src/list-agents.ts";
 import { renderMonitor } from "../src/monitor.ts";
-import { TITLE_MAX, boardItemStatus, closingIssueUrls, deriveTitle, issueUrl, normalizeTitle } from "../src/tools.ts";
+import { TITLE_MAX, boardItemStatus, closingIssueUrls, deriveTitle, issueUrl, normalizeTitle, selectBoardItem } from "../src/tools.ts";
 import { withDefaultTimeout } from "../src/codemode.ts";
 import { acquireLock } from "../src/lock.ts";
 
@@ -617,4 +617,22 @@ test("codemode: a script without timeout_ms gets the default deadline", () => {
 	assert.equal(merged, `// @options: {"max_output_tokens":500,"timeout_ms":1234}\n${plain}`);
 	const malformed = `// @options: {oops}\n${plain}`;
 	assert.equal(withDefaultTimeout(malformed), malformed);
+});
+
+test("board items: the URL query picks the item of the right project", () => {
+	const response = {
+		data: {
+			resource: {
+				projectItems: {
+					nodes: [
+						{ id: "other", project: { id: "P_other" }, fieldValueByName: { name: "Todo" } },
+						{ id: "mine", project: { id: "P_mine" }, fieldValueByName: { name: "In Review" } },
+					],
+				},
+			},
+		},
+	};
+	assert.deepEqual(selectBoardItem(response, "P_mine"), { id: "mine", status: "In Review" });
+	assert.equal(selectBoardItem(response, "P_missing"), undefined);
+	assert.equal(selectBoardItem({}, "P_mine"), undefined);
 });
