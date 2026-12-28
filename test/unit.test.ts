@@ -16,6 +16,7 @@ import { formatNotice, splitMessage } from "../src/discord.ts";
 import { entryTimestamp, formatAgents, formatAge, formatTokens, rowLabel, truncate, type AgentReport } from "../src/list-agents.ts";
 import { renderMonitor } from "../src/monitor.ts";
 import { TITLE_MAX, boardItemStatus, closingIssueUrls, deriveTitle, issueUrl, normalizeTitle } from "../src/tools.ts";
+import { withDefaultTimeout } from "../src/codemode.ts";
 import { acquireLock } from "../src/lock.ts";
 
 /** Write a config file to a scratch directory and return its path. */
@@ -601,4 +602,19 @@ test("board items: Status is read from gh's top-level status or fieldValues", ()
 	);
 	assert.equal(boardItemStatus({ fieldValues: [{ field: { name: "Priority" }, name: "High" }] }), undefined);
 	assert.equal(boardItemStatus({}), undefined);
+});
+
+test("codemode: a script without timeout_ms gets the default deadline", () => {
+	const plain = "text(await tools.github({ action: \"issue_list\" }));";
+	assert.equal(
+		withDefaultTimeout(plain, 600_000),
+		`// @options: {"timeout_ms": 600000}\n${plain}`,
+	);
+	assert.equal(withDefaultTimeout(plain), `// @options: {"timeout_ms": 600000}\n${plain}`);
+	const explicit = `// @options: {"timeout_ms": 1800000}\n${plain}`;
+	assert.equal(withDefaultTimeout(explicit), explicit);
+	const merged = withDefaultTimeout(`// @options: {"max_output_tokens": 500}\n${plain}`, 1234);
+	assert.equal(merged, `// @options: {"max_output_tokens":500,"timeout_ms":1234}\n${plain}`);
+	const malformed = `// @options: {oops}\n${plain}`;
+	assert.equal(withDefaultTimeout(malformed), malformed);
 });

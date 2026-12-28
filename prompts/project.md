@@ -36,6 +36,8 @@ text(issues);
   `while (Date.now() - t < ms) {}` 같은 busy-wait은 영원히 끝나지 않고 실행이 영구히 멈춘다.
   sleep·대기·재시도를 busy-wait으로 만들지 마라. `gh`가 rate limit 오류를 내면 같은 호출을 몇 번만
   다시 시도하고, 계속 실패하면 오류를 그대로 보고하고 다른 일을 진행한다.
+  `timeout_ms`를 생략한 스크립트는 기본 10분(600000ms) 뒤 강제 종료된다. 더 오래 걸리는 스크립트는
+  첫 줄에 `// @options: {"timeout_ms": 1800000}`처럼 직접 정한다.
   `pr_create`는 PR 본문의 `Closes #N`(또는 인자 `issue`)로 연결된 이슈를 `In Review`로,
   `pr_merge`·`issue_close`는 닫히는 이슈를 `Done`으로 **자동으로** 옮긴다(보드에 없으면 자동 추가).
   결과에 `board warning`이 붙으면 보드 갱신이 실패한 것이니 `project_status`로 직접 고치거나 보고에 적는다.
