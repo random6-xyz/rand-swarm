@@ -139,6 +139,45 @@ const NO_CREDENTIALS: CredentialStore = {
 	},
 };
 
+/** The part of models.json the swarm reads: provider keys and the model ids they declare. */
+interface ModelsFile {
+	providers?: Record<string, { apiKey?: unknown; models?: { id?: unknown }[] }>;
+}
+
+function readModelsFile(path: string): ModelsFile {
+	return JSON.parse(readFileSync(path, "utf8")) as ModelsFile;
+}
+
+/** Every `"provider/modelId"` pair models.json declares, in file order. */
+function configuredKeys(file: ModelsFile): string[] {
+	const keys: string[] = [];
+	for (const [provider, entry] of Object.entries(file.providers ?? {})) {
+		for (const model of entry.models ?? []) {
+			if (typeof model.id === "string" && model.id !== "") keys.push(`${provider}/${model.id}`);
+		}
+	}
+	return keys;
+}
+
+/**
+ * Hide pi-ai's built-in model catalog: the swarm only sees the models models.json declares.
+ * `getModels()` is the catalog enumeration compaction thresholds and model hints read; filtering
+ * it here keeps callers off the thousands of built-in models the swarm never uses.
+ */
+function configuredCatalog(models: Models, keys: readonly string[]): Models {
+	const allowed = new Set(keys);
+	return new Proxy(models, {
+		get(target, property) {
+			if (property === "getModels") {
+				return (provider?: string) =>
+					target.getModels(provider).filter((model) => allowed.has(`${model.provider}/${model.id}`));
+			}
+			const value = Reflect.get(target, property, target);
+			return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+		},
+	}) as Models;
+}
+
 /** Environment variables a models.json `apiKey` value refers to, e.g. `$OPENKODO_API_KEY`. */
 function referencedEnvVars(value: unknown): string[] {
 	if (typeof value !== "string") return [];
@@ -148,10 +187,7 @@ function referencedEnvVars(value: unknown): string[] {
 }
 
 /** Fail at boot, with the variable's name, when a provider's API key is not in the environment. */
-function checkKeys(modelsPath: string, providers: readonly string[]): void {
-	const file = JSON.parse(readFileSync(modelsPath, "utf8")) as {
-		providers?: Record<string, { apiKey?: unknown }>;
-	};
+function checkKeys(file: ModelsFile, modelsPath: string, providers: readonly string[]): void {
 	const problems: string[] = [];
 	for (const provider of new Set(providers)) {
 		const apiKey = file.providers?.[provider]?.apiKey;
@@ -169,14 +205,16 @@ function checkKeys(modelsPath: string, providers: readonly string[]): void {
 }
 
 export async function createModels(config: SwarmConfig): Promise<ModelBundle> {
-	checkKeys(config.modelsPath, [config.agents.supervisor.provider, config.agents.project.provider, config.agents.subagent.provider]);
+	const file = readModelsFile(config.modelsPath);
+	checkKeys(file, config.modelsPath, [config.agents.supervisor.provider, config.agents.project.provider, config.agents.subagent.provider]);
 
-	const models = await ModelRuntime.create({
+	const runtime = await ModelRuntime.create({
 		modelsPath: config.modelsPath,
 		credentials: NO_CREDENTIALS,
 		modelsStorePath: join(config.dataDir, "models-store.json"),
 		allowModelNetwork: false,
 	});
+	const models = configuredCatalog(runtime, configuredKeys(file));
 
 	return {
 		models,
