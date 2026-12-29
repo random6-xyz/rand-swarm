@@ -7,7 +7,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { classify } from "../src/agents.ts";
+import { classify, prWatchMessage } from "../src/agents.ts";
 import { resolveCompaction } from "../src/compaction.ts";
 import { ConfigError, loadConfig, loadDotEnv } from "../src/config.ts";
 import { Semaphore } from "../src/concurrency.ts";
@@ -15,7 +15,8 @@ import { createModels, limitModels } from "../src/models.ts";
 import { formatNotice, splitMessage } from "../src/discord.ts";
 import { entryTimestamp, formatAgents, formatAge, formatTokens, rowLabel, truncate, type AgentReport } from "../src/list-agents.ts";
 import { renderMonitor } from "../src/monitor.ts";
-import { TITLE_MAX, boardItemStatus, closingIssueUrls, deriveTitle, issueUrl, normalizeTitle, selectBoardItem } from "../src/tools.ts";
+import { TITLE_MAX, boardItemStatus, checkStateOf, closingIssueUrls, deriveTitle, issueUrl, normalizeTitle, selectBoardItem } from "../src/tools.ts";
+import { parseWorktreeList, removeMergedWorktrees } from "../src/worktree.ts";
 import { withDefaultTimeout } from "../src/codemode.ts";
 import { acquireLock } from "../src/lock.ts";
 
@@ -617,6 +618,115 @@ test("codemode: a script without timeout_ms gets the default deadline", () => {
 	assert.equal(merged, `// @options: {"max_output_tokens":500,"timeout_ms":1234}\n${plain}`);
 	const malformed = `// @options: {oops}\n${plain}`;
 	assert.equal(withDefaultTimeout(malformed), malformed);
+});
+
+test("pr watch: a check rollup reduces to green, red, pending, or none", () => {
+	assert.equal(checkStateOf(undefined), "none");
+	assert.equal(checkStateOf([]), "none");
+	assert.equal(checkStateOf([{ status: "COMPLETED", conclusion: "SUCCESS" }, { state: "SUCCESS" }]), "green");
+	assert.equal(checkStateOf([{ status: "COMPLETED", conclusion: "SKIPPED" }, { state: "NEUTRAL" }]), "green");
+	assert.equal(checkStateOf([{ status: "IN_PROGRESS", conclusion: null }]), "pending");
+	assert.equal(checkStateOf([{ state: "PENDING" }]), "pending");
+	assert.equal(checkStateOf([{ status: "COMPLETED", conclusion: "SUCCESS" }, { status: "QUEUED" }]), "pending");
+	assert.equal(checkStateOf([{ status: "COMPLETED", conclusion: "FAILURE" }]), "red");
+	assert.equal(checkStateOf([{ state: "ERROR" }]), "red");
+	assert.equal(checkStateOf([{ status: "COMPLETED", conclusion: "FAILURE" }, { status: "IN_PROGRESS" }]), "red");
+	// An unknown shape is never called green.
+	assert.equal(checkStateOf([{ something: "else" }]), "pending");
+});
+
+test("pr watch: the message names the pull request, the commit, and the merge permission", () => {
+	const project = {
+		id: "app",
+		name: "app",
+		repo: "owner/app",
+		path: "/src/app",
+		baseBranch: "main",
+		merge: true,
+		createdAt: "2026-01-01T00:00:00.000Z",
+	};
+	const pr = {
+		number: 12,
+		title: "Fix the thing",
+		url: "https://github.com/owner/app/pull/12",
+		headRefName: "fix-thing",
+		headRefOid: "abcdef1234567890",
+		isDraft: false,
+		checks: "green" as const,
+	};
+	const green = prWatchMessage(project, pr);
+	assert.match(green, /PR #12 "Fix the thing" \(커밋 abcdef1\)/);
+	assert.match(green, /머지/);
+	const noMerge = prWatchMessage({ ...project, merge: false }, pr);
+	assert.match(noMerge, /머지하지 마라/);
+	assert.doesNotMatch(noMerge, /머지하고/);
+	const red = prWatchMessage(project, { ...pr, checks: "red" });
+	assert.match(red, /빨간색/);
+	assert.match(red, /delegate/);
+	const none = prWatchMessage(project, { ...pr, checks: "none" });
+	assert.match(none, /CI 검사가 없다/);
+});
+
+test("worktrees: porcelain output is parsed into path and branch", () => {
+	const listing = [
+		"worktree /src/app",
+		"HEAD 1111111",
+		"branch refs/heads/main",
+		"",
+		"worktree /src/app-worktrees/feat-x",
+		"HEAD 2222222",
+		"branch refs/heads/feat-x",
+		"",
+		"worktree /src/app-worktrees/detached",
+		"HEAD 3333333",
+		"detached",
+		"",
+	].join("\n");
+	assert.deepEqual(parseWorktreeList(listing), [
+		{ path: "/src/app", branch: "main" },
+		{ path: "/src/app-worktrees/feat-x", branch: "feat-x" },
+		{ path: "/src/app-worktrees/detached" },
+	]);
+	assert.deepEqual(parseWorktreeList(""), []);
+});
+
+test("worktrees: only clean worktrees of merged branches are removed", async () => {
+	const listing = [
+		"worktree /src/app",
+		"HEAD 1111111",
+		"branch refs/heads/main",
+		"",
+		"worktree /src/app-worktrees/feat-x",
+		"HEAD 2222222",
+		"branch refs/heads/feat-x",
+		"",
+		"worktree /src/app-worktrees/dirty",
+		"HEAD 3333333",
+		"branch refs/heads/dirty",
+		"",
+		"worktree /src/app-worktrees/unmerged",
+		"HEAD 4444444",
+		"branch refs/heads/unmerged",
+		"",
+	].join("\n");
+	const calls: string[] = [];
+	const run = async (_command: string, args: readonly string[], options: { cwd?: string } = {}): Promise<string> => {
+		calls.push(`${args.join(" ")} @${options.cwd ?? ""}`);
+		if (args[0] === "worktree" && args[1] === "list") return listing;
+		if (args[0] === "status") return options.cwd?.endsWith("/dirty") ? " M file.ts\n" : "";
+		return "";
+	};
+	const logs: string[] = [];
+	const removed = await removeMergedWorktrees("/src/app", new Set(["main", "feat-x", "dirty"]), run, (line) => logs.push(line));
+	assert.deepEqual(removed, ["/src/app-worktrees/feat-x"]);
+	assert.ok(!calls.some((call) => call.includes("worktree remove /src/app ")), "the main checkout is never removed");
+	assert.ok(!calls.some((call) => call.includes("worktree remove /src/app-worktrees/dirty")), "a dirty worktree is kept");
+	assert.ok(calls.some((call) => call.includes("worktree prune")));
+	assert.ok(logs.some((line) => line.includes("uncommitted changes")));
+	// Nothing to do when no pull request has been merged.
+	calls.length = 0;
+	assert.deepEqual(await removeMergedWorktrees("/src/app", new Set(), run, () => undefined), []);
+	assert.deepEqual(calls, []);
 });
 
 test("board items: the URL query picks the item of the right project", () => {

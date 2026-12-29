@@ -157,6 +157,21 @@ Supervisor (root conversation)
 - **When the issue list is empty** the agent re-analyses the project and files what is genuinely
   worth doing — real gaps, real bugs, real debt. Never issue spam. The idle pulse in
   `Swarm.sweep()` exists to make sure an agent that ran out of work is asked again.
+- **The swarm watches pull requests; no subagent waits for CI.** `Swarm.sweep()` lists each
+  project's open pull requests (`openPullRequests` in `src/tools.ts`, one `gh pr list --json
+  number,title,url,headRefName,headRefOid,isDraft,statusCheckRollup` per project per sweep) and
+  reduces each rollup to `green`, `red`, `pending`, or `none` (`checkStateOf`). A draft or a
+  `pending` pull request is left alone. A settled one is announced to the project's agent with
+  `prWatchMessage` — all green and it merges, red and it fixes, `none` and it judges — as a
+  submission whose request id is `prwatch:<project>:<pr>:<headRefOid>:<state>`. One message per
+  commit and check state, and a new push is a new message. When a project was told about a pull
+  request, that sweep does not also send it the idle tick.
+- **Worktrees are cleaned up after merge.** The subagent works in `../<repo>-worktrees/<branch>`
+  and never removes it. `pr_merge` removes that pull request's worktree right after the merge,
+  and `Swarm.sweep()` removes the worktrees of recently merged pull requests
+  (`mergedPullRequestBranches` + `removeMergedWorktrees` in `src/worktree.ts`), which also covers
+  a merge done by a human. The main checkout is never touched, and a worktree with uncommitted
+  changes is kept and logged instead of deleted.
 - **Branch protection and CI are never bypassed.** A red check means the change is not done; no
   force push, no merge on red.
 - A **security problem** is fixed first and reported after (`notify` with `kind: "security"`,
@@ -249,7 +264,9 @@ systemd runs `swarm.sh start`; `swarm.sh` is the only entry point a human uses.
 - `stop` sends SIGTERM and waits up to 60 s for the Harness to close, so no commit is cut in
   half; then it resorts to SIGKILL.
 - `restart` is stop then start; the Harness resumes the work that was in flight.
-- Logs go to `data/swarm.log`.
+- Logs go to `data/swarm.log`; `start` rotates it before launching when it has passed 8 MiB
+  (`SWARM_LOG_MAX_BYTES`), keeping five old files. The systemd path (`run`) logs to the journal
+  and is rotated by journald.
 - `agents` prints the current agents — the supervisor, each project (with repo, merge flag and
   directory), and every active subagent labelled `<project>/<title>` directly under the project
   that delegated it — with each one's state (busy/idle), turns, age since the current run woke
@@ -281,6 +298,7 @@ rand-swarm/
 │   ├── models.ts              # models.json providers, keys from .env, no stored credentials
 │   ├── provision.ts           # how a project and a subagent conversation is configured
 │   ├── state.ts               # the project registry document
+│   ├── worktree.ts            # worktree parsing and post-merge cleanup
 │   └── tools.ts               # the swarm tool namespace
 ├── prompts/
 │   ├── supervisor.md
@@ -298,6 +316,24 @@ rand-swarm/
     └── swarm.lock
 ```
 
+## Testing
+
+- **`npm test` is the pure layer**: config, compaction, message splitting, failure
+  classification, board helpers, check-state reduction, worktree parsing. No model calls, no
+  network, no database. The `test/probe*.mts` scripts need a real model or a real kill and are
+  run by hand.
+- **A fix needs proof, not necessarily a test.** A repro command, a scenario run, or a before/after
+  capture counts. Commit a new test only when it catches a regression the types, the schema, or an
+  existing test miss, and when the consequence is real: lost or corrupted state, a stuck run, a
+  wrong board or worktree action, a wrong merge decision.
+- **Extend before adding.** When a table or an existing test covers the behavior, add a row or an
+  assertion there instead of a new test.
+- **No time-based waiting.** A test that needs a sleep or a polling loop to pass is wrong; await
+  the durable signal or the submission instead. Probers that must talk to a real model may use a
+  deadline, and only there.
+- **Nothing that only a type already guarantees.** No tests for `tsc`-provable shapes, for
+  `JSON.stringify` round trips, or for a single `if`.
+
 ## What has to be verified
 
 Checked by hand after any change, because each one needs a real model or a real kill:
@@ -306,6 +342,10 @@ Checked by hand after any change, because each one needs a real model or a real 
 - **Project registration** — `npm run probe`: `add_project` creates the conversation, records
   it, and delivers the first brief in the same commit.
 - **Automatic merge** — a project opens a pull request and merges it after its checks pass.
+- **Pull request watching** — a subagent reports without waiting for CI; the sweep announces the
+  settled checks to the project agent once per commit, and the merge follows.
+- **Worktree cleanup** — a merged pull request's worktree is gone after the merge; one with
+  uncommitted changes is still there and logged.
 - **Discord notices** — a failed run posts `api_failure` once per window, and a project's
   `notify` reaches its own channel.
 - **Failure recovery** — `npm run probe:restart`: a second copy is refused, a SIGKILLed swarm

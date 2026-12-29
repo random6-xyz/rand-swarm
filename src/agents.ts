@@ -40,7 +40,9 @@ import {
 	type ProjectRecord,
 	type SwarmState,
 } from "./state.ts";
-import { SUBAGENT_TASK_KIND, SUPERVISOR_CONVERSATION, answerOf, createSwarmExtension, projectOfConversation } from "./tools.ts";
+import { SUBAGENT_TASK_KIND, SUPERVISOR_CONVERSATION, answerOf, createSwarmExtension, mergedPullRequestBranches, openPullRequests, projectOfConversation, runCommand } from "./tools.ts";
+import type { OpenPullRequest } from "./tools.ts";
+import { removeMergedWorktrees } from "./worktree.ts";
 
 export interface SwarmOptions {
 	config: SwarmConfig;
@@ -66,6 +68,24 @@ export function classify(reason: string, detail: string | undefined): "authentic
 	}
 	if (/quota|insufficient|rate.?limit|429|too many|balance|credit|payment|billing|capacity/.test(text)) return "usage";
 	return "other";
+}
+
+/**
+ * What a project agent is told when a pull request's checks have settled. The message carries
+ * what the agent would otherwise spend a tool call to learn: which pull request, which commit,
+ * and whether it is allowed to merge.
+ */
+export function prWatchMessage(project: ProjectRecord, pr: OpenPullRequest): string {
+	const head = pr.headRefOid ? ` (커밋 ${pr.headRefOid.slice(0, 7)})` : "";
+	const label = `PR #${pr.number}${pr.title ? ` "${pr.title}"` : ""}${head}`;
+	if (pr.checks === "red") {
+		return `${label}의 검사가 빨간색이다. pr_view로 실패한 검사와 원인을 확인하고, 고칠 수 있으면 수정 작업을 delegate하라. 고칠 수 없으면 실패한 검사와 원인을 보고하라.`;
+	}
+	const what = pr.checks === "none" ? "설정된 CI 검사가 없다" : "검사가 모두 초록이다";
+	if (project.merge === false) {
+		return `${label}: ${what}. pr_view로 확인하고 검토 결과를 보고하라. 이 프로젝트는 머지 권한이 없으니 머지하지 마라.`;
+	}
+	return `${label}: ${what}. pr_view로 확인하고, 변경이 올바르면 머지하고 연결된 이슈를 닫아라. 고칠 것이 있으면 수정 작업을 delegate하라.`;
 }
 
 /** Whether two project records carry the same config-owned fields. */
@@ -96,6 +116,8 @@ export class Swarm {
 	private readonly notices = new Map<string, number>();
 	/** The answer entry already posted to Discord for a conversation: several steers, one answer. */
 	private readonly lastReplies = new Map<number, number>();
+	/** The last PR fingerprint nudged per `project:pr`: one message per commit and check state. */
+	private readonly prNudges = new Map<string, string>();
 	private sweeper: ReturnType<typeof setInterval> | undefined;
 	private stopping = false;
 
@@ -452,6 +474,11 @@ export class Swarm {
 			if (project.enabled === false) continue;
 			if (delegating.has(project.conversationId)) continue;
 			if (!(await this.isIdle(project.conversationId))) continue;
+			// A pull request whose checks have settled is the most valuable next thing to do, so it
+			// replaces the idle tick: the agent is told about the PR instead of being told to look.
+			const nudged = await this.watchPullRequests(project);
+			await this.cleanupWorktrees(project);
+			if (nudged) continue;
 			await this.say(
 				project.conversationId,
 				`Continue your work on ${project.repo}. Review the open issues and pull requests, pick the most valuable next change, and land it. If the issue list is empty, analyse the project and file what is genuinely worth doing. Report progress to the supervisor when you finish a piece of work.`,
@@ -461,6 +488,50 @@ export class Swarm {
 		await this.harness.commit(async (tx) => {
 			(await stateIn(tx)).lastSweep = new Date().toISOString();
 		}, BACKGROUND_CONTEXT);
+	}
+
+	// ---- pull requests and worktrees ----------------------------------------
+
+	/**
+	 * Tell a project agent when a pull request's checks have settled, so no subagent ever has to
+	 * sit waiting for CI. One message per pull request per commit and check state: the request id
+	 * makes a later sweep a no-op, and a new push is a new nudge. Returns whether it sent one.
+	 */
+	private async watchPullRequests(project: ProjectRecord): Promise<boolean> {
+		if (!project.conversationId) return false;
+		let prs: OpenPullRequest[];
+		try {
+			prs = await openPullRequests(project);
+		} catch (error) {
+			this.log(`pr watch: could not list the pull requests of ${project.id}: ${(error as Error).message}`);
+			return false;
+		}
+		let nudged = false;
+		for (const pr of prs) {
+			if (pr.isDraft || pr.checks === "pending") continue;
+			const key = `${project.id}:${pr.number}`;
+			const fingerprint = `${pr.headRefOid}:${pr.checks}`;
+			if (this.prNudges.get(key) === fingerprint) continue;
+			this.prNudges.set(key, fingerprint);
+			const submission = await this.say(
+				project.conversationId,
+				prWatchMessage(project, pr),
+				`prwatch:${key}:${fingerprint}`,
+			);
+			if (submission) nudged = true;
+		}
+		return nudged;
+	}
+
+	/** Remove the worktrees of merged pull requests; a worktree with changes in it is kept. */
+	private async cleanupWorktrees(project: ProjectRecord): Promise<void> {
+		try {
+			const merged = await mergedPullRequestBranches(project);
+			const removed = await removeMergedWorktrees(project.path, merged, runCommand, this.log);
+			if (removed.length > 0) this.log(`worktrees: removed ${removed.length} merged worktree(s) of ${project.id}`);
+		} catch (error) {
+			this.log(`worktrees: cleanup failed for ${project.id}: ${(error as Error).message}`);
+		}
 	}
 
 	// ---- notices ------------------------------------------------------------
