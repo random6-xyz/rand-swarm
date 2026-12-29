@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Single management entry point for rand-swarm.
 #
-#   ./swarm.sh start | stop | restart | status | logs [lines] | agents | monitor | run
+#   ./swarm.sh start | stop | restart | status | logs [lines] | agents | monitor | web | run
 #
 # `run` stays in the foreground and writes no pid file: that is what systemd starts, so systemd
 # owns the process, its restart policy, and the stop signal.
@@ -137,6 +137,17 @@ monitor() {
   "$NODE_BIN" "$HERE/src/monitor.ts" "$HERE/config.yaml"
 }
 
+# The monitor frame over HTTP for a browser on another device (read-only, no authentication).
+# Stays in the foreground; binds the address in SWARM_MONITOR_HOST (a Tailscale address, never
+# 0.0.0.0) and the port in SWARM_MONITOR_PORT (8787).
+web() {
+  if [[ ! -f "$HERE/config.yaml" ]]; then
+    echo "rand-swarm: no config.yaml; copy config.example.yaml to config.yaml first" >&2
+    return 1
+  fi
+  "$NODE_BIN" "$HERE/src/monitor-web.ts" "$HERE/config.yaml"
+}
+
 case "${1:-}" in
   start) start ;;
   stop) stop ;;
@@ -146,8 +157,9 @@ case "${1:-}" in
   logs) logs "${2:-80}" ;;
   agents) agents ;;
   monitor) monitor ;;
+  web) web ;;
   *)
-    echo "usage: $0 {start|stop|restart|status|logs [lines]|agents|monitor|run}" >&2
+    echo "usage: $0 {start|stop|restart|status|logs [lines]|agents|monitor|web|run}" >&2
     exit 2
     ;;
 esac

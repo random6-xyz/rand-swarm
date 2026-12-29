@@ -1,0 +1,22 @@
+[Unit]
+Description=rand-swarm monitor web view (read-only)
+Documentation=file:///opt/rand-swarm/docs/SPEC.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rand
+WorkingDirectory=/opt/rand-swarm
+# The page has no authentication: bind a Tailscale address on the tailnet (never 0.0.0.0).
+# `tailscale ip -4` on this machine prints it. Change this to the machine's own address.
+Environment=SWARM_MONITOR_HOST=100.64.0.1
+Environment=SWARM_MONITOR_PORT=8787
+# Seconds between page reloads; the page is refreshed in place (default 2000 ms).
+Environment=SWARM_MONITOR_INTERVAL_MS=2000
+ExecStart=/opt/rand-swarm/swarm.sh web
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
