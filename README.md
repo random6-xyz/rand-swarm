@@ -68,6 +68,27 @@ tailnet machine can skip the web view and run the TUI over SSH:
 `ssh -t 100.64.0.1 'cd /opt/rand-swarm && ./swarm.sh monitor'`.
 `deploy/rand-swarm-monitor.service` runs the web view under systemd, separate from the swarm.
 
+### Resource limits
+
+`start` (and `restart`) puts the whole swarm in a cgroup v2 scope with `systemd-run --user
+--scope` under `swarm.slice`, so the limits cover everything the swarm spawns — `node`, the
+subagents' `bash`, `git`, `npm test`, and Playwright's Chromium. The defaults are about 90%
+of this 15.5 GiB / 12-core host (14G RAM, 10G swap, 10.8 cores):
+
+| property | default | environment override |
+|---|---|---|
+| `MemoryHigh` | `13G` | `SWARM_MEMORY_HIGH` |
+| `MemoryMax` | `14G` | `SWARM_MEMORY_MAX` |
+| `MemorySwapMax` | `10G` | `SWARM_MEMORY_SWAP_MAX` |
+| `CPUQuota` | `1080%` | `SWARM_CPU_QUOTA` |
+| `TasksMax` | `2048` | `SWARM_TASKS_MAX` |
+| slice | `swarm.slice` | `SWARM_CGROUP_SLICE` |
+
+Set a variable to the empty string to drop that property. `./swarm.sh status` prints the
+cgroup path and the effective limits. The user manager must be running (an ssh login has one);
+without it `start` says so and starts without limits. `run` — what `deploy/rand-swarm.service`
+uses — is not wrapped: the unit itself carries the same limits.
+
 For a server, let systemd own the process (it runs `swarm.sh run`, which stays in the
 foreground — no pid file, no detaching):
 

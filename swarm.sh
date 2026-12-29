@@ -9,6 +9,12 @@
 # The process is the only writer of data/state.sqlite, so `start` refuses to run a second
 # copy: a stray second process would fight the first over the database. `stop` waits for the
 # Harness to close so no half-finished commit is left behind.
+#
+# Resource limits (cgroup v2): `start` launches the swarm through `systemd-run --user --scope`
+# in a transient scope under swarm.slice, so every child it spawns — bash, git, npm test,
+# Playwright Chromium — inherits the same limits. Override any of them from the environment;
+# an empty value drops that property. `run` (what the systemd unit uses) does not wrap: the
+# unit itself carries the same limits.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,7 +23,35 @@ LOG_FILE="$HERE/data/swarm.log"
 NODE_BIN="${NODE_BIN:-node}"
 ENTRY="$HERE/src/main.ts"
 
+CGROUP_SLICE="${SWARM_CGROUP_SLICE:-swarm.slice}"
+MEMORY_HIGH="${SWARM_MEMORY_HIGH:-13G}"
+MEMORY_MAX="${SWARM_MEMORY_MAX:-14G}"
+MEMORY_SWAP_MAX="${SWARM_MEMORY_SWAP_MAX:-10G}"
+CPU_QUOTA="${SWARM_CPU_QUOTA:-1080%}"
+TASKS_MAX="${SWARM_TASKS_MAX:-2048}"
+
 mkdir -p "$HERE/data"
+
+# Whether `systemd-run --user` can create a scope: the binary exists and the user manager's bus
+# socket is reachable (an ssh session without a lingering user manager has none).
+scope_available() {
+  command -v systemd-run >/dev/null 2>&1 || return 1
+  local runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  [[ -S "$runtime/bus" ]] || return 1
+  export XDG_RUNTIME_DIR="$runtime"
+  return 0
+}
+
+# The `-p` properties for the transient scope, skipping any limit left empty.
+scope_properties() {
+  local out=()
+  if [[ -n "$MEMORY_HIGH" ]]; then out+=(-p "MemoryHigh=$MEMORY_HIGH"); fi
+  if [[ -n "$MEMORY_MAX" ]]; then out+=(-p "MemoryMax=$MEMORY_MAX"); fi
+  if [[ -n "$MEMORY_SWAP_MAX" ]]; then out+=(-p "MemorySwapMax=$MEMORY_SWAP_MAX"); fi
+  if [[ -n "$CPU_QUOTA" ]]; then out+=(-p "CPUQuota=$CPU_QUOTA"); fi
+  if [[ -n "$TASKS_MAX" ]]; then out+=(-p "TasksMax=$TASKS_MAX"); fi
+  if [[ ${#out[@]} -gt 0 ]]; then printf '%s\n' "${out[@]}"; fi
+}
 
 running() {
   [[ -f "$PID_FILE" ]] || return 1
@@ -62,11 +96,26 @@ start() {
   fi
   rotate_log
   echo "starting rand-swarm"
-  nohup "$NODE_BIN" "$ENTRY" >>"$LOG_FILE" 2>&1 &
-  echo $! >"$PID_FILE"
+  if scope_available; then
+    local props
+    mapfile -t props < <(scope_properties)
+    local unit="rand-swarm-$$"
+    # --scope execs the command in the same pid, so $! is the swarm process itself.
+    nohup systemd-run --user --scope -q --unit="$unit" --slice="$CGROUP_SLICE" \
+      "${props[@]}" -- "$NODE_BIN" "$ENTRY" >>"$LOG_FILE" 2>&1 &
+    echo $! >"$PID_FILE"
+  else
+    echo "rand-swarm: systemd-run --user is unavailable; starting without cgroup limits" >&2
+    nohup "$NODE_BIN" "$ENTRY" >>"$LOG_FILE" 2>&1 &
+    echo $! >"$PID_FILE"
+  fi
   sleep 2
   if running; then
-    echo "rand-swarm started (pid $(cat "$PID_FILE"), log $LOG_FILE)"
+    local where=""
+    local cg
+    cg="$(sed -n 's/^0:://p' "/proc/$(cat "$PID_FILE")/cgroup" 2>/dev/null || true)"
+    [[ -n "$cg" ]] && where=" in cgroup $cg"
+    echo "rand-swarm started (pid $(cat "$PID_FILE"), log $LOG_FILE$where)"
   else
     echo "rand-swarm exited during startup; see $LOG_FILE" >&2
     tail -n 20 "$LOG_FILE" >&2 || true
@@ -105,6 +154,11 @@ status() {
     echo "rand-swarm is running (pid $pid)"
     if command -v ps >/dev/null 2>&1; then
       ps -o pid=,etime=,rss=,args= -p "$pid" | sed 's/^/  /'
+    fi
+    local cg
+    cg="$(sed -n 's/^0:://p' "/proc/$pid/cgroup" 2>/dev/null || true)"
+    if [[ -n "$cg" && -r "/sys/fs/cgroup$cg/memory.max" ]]; then
+      echo "  cgroup: $cg (memory.max=$(cat "/sys/fs/cgroup$cg/memory.max" 2>/dev/null || echo '?') cpu.max=$(cat "/sys/fs/cgroup$cg/cpu.max" 2>/dev/null || echo '?') pids.max=$(cat "/sys/fs/cgroup$cg/pids.max" 2>/dev/null || echo '?'))"
     fi
     return 0
   fi

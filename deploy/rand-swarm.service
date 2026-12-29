@@ -15,6 +15,15 @@ RestartSec=10
 # Shutdown waits for the Harness to close, so no commit is cut in half.
 KillSignal=SIGTERM
 TimeoutStopSec=60
+# Whole-swarm cgroup v2 limits: every child the swarm spawns (bash, git, Playwright Chromium)
+# inherits them. Keep these in step with the defaults in swarm.sh, which `start` applies with
+# systemd-run --user --scope when there is no unit.
+MemoryHigh=13G
+MemoryMax=14G
+MemorySwapMax=10G
+CPUQuota=1080%
+TasksMax=2048
+Environment=NODE_OPTIONS=--max-old-space-size=8192
 
 [Install]
 WantedBy=multi-user.target
