@@ -15,6 +15,7 @@ import { createModels, limitModels } from "../src/models.ts";
 import { formatNotice, splitMessage } from "../src/discord.ts";
 import { entryTimestamp, formatAgents, formatAge, formatTokens, rowLabel, truncate, type AgentReport } from "../src/list-agents.ts";
 import { renderMonitor } from "../src/monitor.ts";
+import { clampWidth, escapeHtml, renderMonitorPage } from "../src/monitor-web.ts";
 import { TITLE_MAX, boardItemStatus, checkStateOf, closingIssueUrls, deriveTitle, issueUrl, normalizeTitle, selectBoardItem } from "../src/tools.ts";
 import { parseWorktreeList, removeMergedWorktrees } from "../src/worktree.ts";
 import { withDefaultTimeout } from "../src/codemode.ts";
@@ -382,6 +383,27 @@ test("monitor: the frame shows uptime, totals, activity and fits the screen", ()
 	assert.ok(short.length <= 8);
 	assert.match(short.join("\n"), /stopped/);
 	assert.match(short.join("\n"), /paused · p resume/);
+});
+
+test("monitor web: the page reloads itself and escapes the frame", () => {
+	const lines = ["rand-swarm ● running", "<b>star/title</b> & <script>"];
+	const html = renderMonitorPage(lines, { width: 80, intervalSeconds: 2 });
+	assert.match(html, /<meta http-equiv="refresh" content="2">/);
+	assert.match(html, /<pre>rand-swarm ● running\n&lt;b&gt;star\/title&lt;\/b&gt; &amp; &lt;script&gt;<\/pre>/);
+	assert.ok(!html.includes("<script>"));
+	assert.match(html, /<body data-cols="80">/);
+	assert.equal(escapeHtml("a & b"), "a &amp; b");
+});
+
+test("monitor web: the width query is 80 when absent or unreadable and clamps to 40..200", () => {
+	assert.equal(clampWidth(undefined), 80);
+	assert.equal(clampWidth(null), 80);
+	assert.equal(clampWidth(""), 80);
+	assert.equal(clampWidth("abc"), 80);
+	assert.equal(clampWidth("10"), 40);
+	assert.equal(clampWidth("999"), 200);
+	assert.equal(clampWidth("60"), 60);
+	assert.equal(clampWidth("60.4"), 60);
 });
 
 test("titles: short English labels, 30 chars max, whitespace cleaned", () => {

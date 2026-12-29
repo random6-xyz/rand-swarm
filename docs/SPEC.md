@@ -258,6 +258,7 @@ systemd runs `swarm.sh start`; `swarm.sh` is the only entry point a human uses.
 ./swarm.sh logs [lines]
 ./swarm.sh agents
 ./swarm.sh monitor
+./swarm.sh web
 ```
 
 - `start` refuses to run a second copy (pid file, plus the lock inside `src/lock.ts`).
@@ -274,6 +275,15 @@ systemd runs `swarm.sh start`; `swarm.sh` is the only entry point a human uses.
   and last failure. It reads the database through the
   storage layer's read calls, so it works while the swarm is running and never starts a second
   writer. `monitor` is the same data as a one-second live frame sized for half a laptop screen.
+- `web` is the same frame over HTTP, for a browser on another device: `/` is an HTML page that
+  reloads itself (`?w=<cols>`, 40..200), `/raw` is the plain-text frame. It is read-only, has no
+  authentication, and listens only when `SWARM_MONITOR_HOST` names an address — a Tailscale
+  address on the tailnet, never `0.0.0.0` (a warning is printed if you do). `SWARM_MONITOR_PORT`
+  (default 8787) and `SWARM_MONITOR_INTERVAL_MS` (default 2000) set the rest. It resolves the
+  database and pid file from `config.yaml` like every other subcommand (`dataDir`/`database`),
+  so it reads the same database without competing for the writer lock. `deploy/rand-swarm-monitor.service`
+  runs it under systemd, separate from the swarm process. A terminal on another tailnet machine
+  does not need it: `ssh -t <host> 'cd /opt/rand-swarm && ./swarm.sh monitor'` is the same TUI.
 
 ## File layout
 
@@ -282,9 +292,10 @@ rand-swarm/
 ├── package.json
 ├── models.json                # providers and models; apiKey names an env var (no secrets)
 ├── config.example.yaml        # copy to config.yaml and edit
-├── swarm.sh                   # start | stop | restart | status | logs
+├── swarm.sh                   # start | stop | restart | status | logs | agents | monitor | web
 ├── docs/SPEC.md               # this document
 ├── deploy/rand-swarm.service  # systemd unit
+├── deploy/rand-swarm-monitor.service  # systemd unit: the web view
 ├── src/
 │   ├── main.ts                # entry point, signals, single-writer lock
 │   ├── agents.ts              # Harness wiring, bootstrap, sweep, notices
@@ -294,6 +305,7 @@ rand-swarm/
 │   ├── discord.ts             # gateway + REST client, notices
 │   ├── list-agents.ts         # `swarm.sh agents`: the current agents and what they do
 │   ├── monitor.ts             # `swarm.sh monitor`: the live one-second frame
+│   ├── monitor-web.ts         # `swarm.sh web`: the same frame over HTTP (read-only)
 │   ├── lock.ts                # one writer per database
 │   ├── models.ts              # models.json providers, keys from .env, no stored credentials
 │   ├── provision.ts           # how a project and a subagent conversation is configured

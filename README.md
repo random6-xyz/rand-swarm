@@ -46,6 +46,7 @@ because they are what the agents read.
 ./swarm.sh status
 ./swarm.sh agents     # the current agents: supervisor, projects, active subagents
 ./swarm.sh monitor    # live view, refreshed every second (fits half a 14" screen; q quits, p pauses, r refreshes)
+./swarm.sh web        # the same frame over HTTP for a browser on another device (SWARM_MONITOR_HOST, read-only)
 ./swarm.sh logs 200
 ./swarm.sh restart
 ./swarm.sh stop
@@ -53,6 +54,19 @@ because they are what the agents read.
 
 Only one process may hold the database: `start` refuses a second copy, and `src/lock.ts` enforces
 the same rule when the entry point is run directly. A restart resumes whatever was in flight.
+
+To watch the swarm from another device on your Tailscale tailnet, run the read-only web view on
+the swarm host (it has no authentication, so bind the machine's Tailscale address — `tailscale ip -4`
+— and never `0.0.0.0`):
+
+```bash
+SWARM_MONITOR_HOST=100.64.0.1 ./swarm.sh web     # http://100.64.0.1:8787/ ; plain text at /raw
+```
+
+Open that address in a browser on a phone (or on any tailnet machine). A terminal on another
+tailnet machine can skip the web view and run the TUI over SSH:
+`ssh -t 100.64.0.1 'cd /opt/rand-swarm && ./swarm.sh monitor'`.
+`deploy/rand-swarm-monitor.service` runs the web view under systemd, separate from the swarm.
 
 For a server, let systemd own the process (it runs `swarm.sh run`, which stays in the
 foreground — no pid file, no detaching):
