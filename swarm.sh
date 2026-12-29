@@ -35,6 +35,21 @@ run() {
   exec "$NODE_BIN" "$ENTRY"
 }
 
+# Keep data/swarm.log bounded. `start` appends to it forever, so rotate it before a start when it
+# has grown past SWARM_LOG_MAX_BYTES (8 MiB by default), keeping five old files. The systemd path
+# (`run`) writes to the journal instead and is rotated by journald.
+rotate_log() {
+  [[ -f "$LOG_FILE" ]] || return 0
+  local size max i
+  size="$(wc -c <"$LOG_FILE" 2>/dev/null || echo 0)"
+  max="${SWARM_LOG_MAX_BYTES:-8388608}"
+  [[ "$size" -ge "$max" ]] || return 0
+  for i in 4 3 2 1; do
+    [[ -f "$LOG_FILE.$i" ]] && mv -f "$LOG_FILE.$i" "$LOG_FILE.$((i + 1))"
+  done
+  mv -f "$LOG_FILE" "$LOG_FILE.1"
+}
+
 start() {
   if running; then
     echo "rand-swarm is already running (pid $(cat "$PID_FILE"))"
@@ -45,6 +60,7 @@ start() {
     echo "rand-swarm: no config.yaml; copy config.example.yaml to config.yaml first" >&2
     return 1
   fi
+  rotate_log
   echo "starting rand-swarm"
   nohup "$NODE_BIN" "$ENTRY" >>"$LOG_FILE" 2>&1 &
   echo $! >"$PID_FILE"

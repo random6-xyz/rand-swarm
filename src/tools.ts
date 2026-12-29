@@ -19,6 +19,7 @@ import type { SwarmConfig } from "./config.ts";
 import { DiscordError, notify as postToDiscord, postNotice, type Notice } from "./discord.ts";
 import type { Discord } from "./discord.ts";
 import { configureSubagent, createProjectConversation } from "./provision.ts";
+import { removeMergedWorktrees } from "./worktree.ts";
 import {
 	SUPERVISOR,
 	SubagentDoc,
@@ -155,6 +156,103 @@ export function closingIssueUrls(body: string, defaultRepo: string | undefined):
 		urls.set(url.toLowerCase(), url);
 	}
 	return [...urls.values()];
+}
+
+/** How a pull request's checks stand: all green, something red, still running, or none configured. */
+export type PrCheckState = "green" | "red" | "pending" | "none";
+
+const FAILED_CHECKS = new Set(["FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"]);
+const PASSING_CHECKS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
+
+/**
+ * Reduce `gh pr view/list --json statusCheckRollup` to one word. A CheckRun carries `status` and
+ * `conclusion`; a legacy commit status carries only `state`. Anything the swarm does not
+ * recognize counts as pending, so a pull request is never called green on an unknown shape.
+ */
+export function checkStateOf(rollup: unknown): PrCheckState {
+	if (!Array.isArray(rollup) || rollup.length === 0) return "none";
+	let pending = false;
+	for (const raw of rollup) {
+		if (!raw || typeof raw !== "object") continue;
+		const entry = raw as { status?: unknown; conclusion?: unknown; state?: unknown };
+		const status = typeof entry.status === "string" ? entry.status.toUpperCase() : "";
+		const verdict = (typeof entry.conclusion === "string"
+			? entry.conclusion
+			: typeof entry.state === "string"
+				? entry.state
+				: ""
+		).toUpperCase();
+		if (FAILED_CHECKS.has(verdict)) return "red";
+		if (PASSING_CHECKS.has(verdict) && (status === "" || status === "COMPLETED")) continue;
+		pending = true;
+	}
+	return pending ? "pending" : "green";
+}
+
+export interface OpenPullRequest {
+	number: number;
+	title: string;
+	url: string;
+	headRefName: string;
+	/** The commit the checks ran on; a new push is a new commit and so a new nudge. */
+	headRefOid: string;
+	isDraft: boolean;
+	checks: PrCheckState;
+}
+
+/** The open pull requests of a project, each with its checks reduced to one word. */
+export async function openPullRequests(project: ProjectRecord): Promise<OpenPullRequest[]> {
+	const raw = await runCommand(
+		"gh",
+		[
+			"pr",
+			"list",
+			"--repo",
+			project.repo,
+			"--state",
+			"open",
+			"--limit",
+			"50",
+			"--json",
+			"number,title,url,headRefName,headRefOid,isDraft,statusCheckRollup",
+		],
+		{ cwd: project.path },
+	);
+	const parsed = JSON.parse(raw) as unknown;
+	if (!Array.isArray(parsed)) return [];
+	return parsed.flatMap((item) => {
+		if (!item || typeof item !== "object") return [];
+		const pr = item as Record<string, unknown>;
+		if (typeof pr.number !== "number") return [];
+		return [
+			{
+				number: pr.number,
+				title: typeof pr.title === "string" ? pr.title : "",
+				url: typeof pr.url === "string" ? pr.url : "",
+				headRefName: typeof pr.headRefName === "string" ? pr.headRefName : "",
+				headRefOid: typeof pr.headRefOid === "string" ? pr.headRefOid : "",
+				isDraft: pr.isDraft === true,
+				checks: checkStateOf(pr.statusCheckRollup),
+			},
+		];
+	});
+}
+
+/** Branches of the project's recently merged pull requests, for worktree cleanup. */
+export async function mergedPullRequestBranches(project: ProjectRecord): Promise<Set<string>> {
+	const raw = await runCommand(
+		"gh",
+		["pr", "list", "--repo", project.repo, "--state", "merged", "--limit", "30", "--json", "headRefName"],
+		{ cwd: project.path },
+	);
+	const parsed = JSON.parse(raw) as unknown;
+	if (!Array.isArray(parsed)) return new Set();
+	return new Set(
+		parsed.flatMap((item) => {
+			const branch = item && typeof item === "object" ? (item as { headRefName?: unknown }).headRefName : undefined;
+			return typeof branch === "string" && branch !== "" ? [branch] : [];
+		}),
+	);
 }
 
 const GITHUB_ACTIONS = [
@@ -970,6 +1068,20 @@ async function runGithub(
 				throw new Error(`Merging is disabled for ${target.repo} (merge: false). Open the pull request and report; a human merges.`);
 			}
 			await runCommand("gh", ["pr", "merge", String(args.number), ...repoArgs, "--squash", "--delete-branch"], { cwd });
+			// The worktree the change was built in has done its job. A dirty one is kept.
+			if (project) {
+				try {
+					const view = JSON.parse(
+						await runCommand("gh", ["pr", "view", String(args.number), ...repoArgs, "--json", "headRefName"], { cwd }),
+					) as { headRefName?: string };
+					if (view.headRefName) {
+						const removed = await removeMergedWorktrees(project.path, new Set([view.headRefName]), runCommand, log);
+						if (removed.length > 0) log(`pr_merge: removed worktree ${removed.join(", ")}`);
+					}
+				} catch (error) {
+					log(`pr_merge: worktree cleanup failed for #${args.number}: ${(error as Error).message}`);
+				}
+			}
 			let urls: string[] = [];
 			try {
 				if (args.issue !== undefined && repo) {
