@@ -20,8 +20,34 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PID_FILE="$HERE/data/swarm.pid"
 LOG_FILE="$HERE/data/swarm.log"
-NODE_BIN="${NODE_BIN:-node}"
 ENTRY="$HERE/src/main.ts"
+
+# Prefer an explicit NODE_BIN (systemd sets it); otherwise `node` on PATH; otherwise the user's
+# known installs. A non-interactive shell (ssh `bash swarm.sh monitor`, systemd) often has a PATH
+# without the user's node, and on this machine ~/.zshenv does not add it (only ~/.zprofile does,
+# which login shells read). When the binary's directory is known, put it on PATH too so the
+# subagents' `node`/`npm test` calls find it.
+if [[ -z "${NODE_BIN:-}" ]]; then
+  if command -v node >/dev/null 2>&1; then
+    NODE_BIN="$(command -v node)"
+  else
+    for candidate in \
+      "$HOME/.local/share/pi-node/current/bin/node" \
+      "$HOME"/.nvm/versions/node/*/bin/node; do
+      if [[ -x "$candidate" ]]; then NODE_BIN="$candidate"; break; fi
+    done
+    NODE_BIN="${NODE_BIN:-node}"
+  fi
+fi
+if [[ "$NODE_BIN" == */* && -x "$NODE_BIN" ]]; then
+  NODE_DIR="$(dirname "$NODE_BIN")"
+  case ":${PATH:-}:" in
+    *":$NODE_DIR:"*) ;;
+    *) PATH="$NODE_DIR:${PATH:-}" ;;
+  esac
+  export PATH
+fi
+export NODE_BIN
 
 CGROUP_SLICE="${SWARM_CGROUP_SLICE:-swarm.slice}"
 MEMORY_HIGH="${SWARM_MEMORY_HIGH:-13G}"
