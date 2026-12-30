@@ -385,6 +385,44 @@ test("monitor: the frame shows uptime, totals, activity and fits the screen", ()
 	assert.match(short.join("\n"), /paused · p resume/);
 });
 
+test("monitor: projects disabled in config.yaml are hidden", () => {
+	const now = 1_700_000_000_000;
+	const enabled = {
+		id: "on",
+		name: "on",
+		repo: "owner/on",
+		path: "/srv/on",
+		baseBranch: "main",
+		merge: true,
+		enabled: true,
+		createdAt: "2026-01-01T00:00:00.000Z",
+	};
+	const disabled = { ...enabled, id: "off", name: "off", repo: "owner/off", path: "/srv/off", enabled: false };
+	const report: AgentReport = {
+		database: "/tmp/state.sqlite",
+		finishedSubagents: 0,
+		rows: [
+			{ kind: "supervisor", label: "supervisor", conversationId: 1, projectLabel: "supervisor", busy: false, queued: 0, placed: 0 },
+			{ kind: "project", label: "on", conversationId: 8, project: enabled, projectLabel: "on", busy: false, queued: 0, placed: 0 },
+			{ kind: "project", label: "off", conversationId: 9, project: disabled, projectLabel: "off", busy: false, queued: 0, placed: 0 },
+			{ kind: "subagent", label: "subagent", conversationId: 50, project: disabled, projectLabel: "off", parentConversationId: 9, busy: true, queued: 0, placed: 0 },
+		],
+	};
+	const frame = renderMonitor({
+		report,
+		now,
+		width: 80,
+		height: 20,
+		maxConcurrent: 8,
+		paused: false,
+		color: false,
+	}).join("\n");
+	assert.match(frame, /project on\s+8/);
+	assert.ok(!frame.includes("project off"));
+	assert.ok(!frame.includes("off/"));
+	assert.match(frame, /1 proj · 0 sub/);
+});
+
 test("monitor web: the page reloads itself and escapes the frame", () => {
 	const lines = ["rand-swarm ● running", "<b>star/title</b> & <script>"];
 	const html = renderMonitorPage(lines, { width: 80, intervalSeconds: 2 });

@@ -44,7 +44,12 @@ function paint(text: string, code: string, enabled: boolean): string {
 
 /** Render one monitor frame as plain lines no wider than `state.width`. */
 export function renderMonitor(state: MonitorState): string[] {
-	const { report, now, width, color } = state;
+	// Projects disabled in config.yaml are hidden (their old conversation rows included).
+	const report: AgentReport = {
+		...state.report,
+		rows: state.report.rows.filter((row) => row.project?.enabled !== false),
+	};
+	const { now, width, color } = state;
 	const counts = countAgents(report);
 	const dim = (text: string): string => paint(text, "2", color);
 
