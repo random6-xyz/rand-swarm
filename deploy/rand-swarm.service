@@ -1,15 +1,19 @@
 [Unit]
 Description=rand-swarm — autonomous project swarm on Pi Durable
-Documentation=file:///opt/rand-swarm/docs/SPEC.md
+Documentation=file:///home/rand/idea/mine/rand-swarm/docs/SPEC.md
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=rand
-WorkingDirectory=/opt/rand-swarm
+# systemd's default PATH has no node/npm; point NODE_BIN at the user's install and put its
+# bin directory on PATH so the subagents' `npm test`/`node` calls find them too.
+Environment=NODE_BIN=/home/rand/.local/share/pi-node/current/bin/node
+Environment=PATH=/home/rand/.local/share/pi-node/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+WorkingDirectory=/home/rand/idea/mine/rand-swarm
 # swarm.sh run stays in the foreground, so systemd owns the process and its restart policy.
-ExecStart=/opt/rand-swarm/swarm.sh run
+ExecStart=/home/rand/idea/mine/rand-swarm/swarm.sh run
 Restart=on-failure
 RestartSec=10
 # Shutdown waits for the Harness to close, so no commit is cut in half.
