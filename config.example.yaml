@@ -44,6 +44,36 @@ discord:
   allowedUserIds:
     - "000000000000000000"
 
+# Per-provider concurrency caps and quota probes. A provider whose remaining quota reaches 0 is
+# skipped until its reset time; the other routing candidates take its share.
+#providers:
+#  openkodo:
+#    maxConcurrent: 2
+#    quota:
+#      kind: opencode-go
+#      url: https://opencode.ai/inference/go/v1/usage
+#      # windows: [rolling, weekly, monthly]  # optional filter
+#      # reservePercent: 0                    # remaining <= reserve counts as exhausted
+#  routerplus:
+#    maxConcurrent: 3
+#    quota:
+#      kind: routerplus-pass
+#      url: https://api.routerplus.com/v1/usage/t3code
+#      windows: [pass]                        # Pass window only (credit/key caps are separate)
+
+# Provider/model/thinkingLevel candidates for every agent (supervisor, project, subagent).
+# Weights are relative request shares among the candidates that are currently usable: a provider
+# with no quota left, a cooldown, or an authentication failure drops out and the rest renormalise.
+# Without this block each conversation uses its own configured model.
+#routing:
+#  candidates:
+#    - { provider: openkodo, model: deepseek-v4.1-flash-1214, thinkingLevel: high, weight: 3 }
+#    - { provider: routerplus, model: deepseek/deepseek-v4.1-flash-1214, thinkingLevel: high, weight: 1 }
+#  quotaPollIntervalMs: 60000
+#  cacheTtlMs: 30000
+#  errorCooldownMs: 30000
+#  quotaErrorCooldownMs: 60000
+
 runtime:
   # One model request: retries and idle timeout, both Pi Durable's built-in policy.
   modelRetries: 5

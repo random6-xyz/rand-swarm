@@ -18,6 +18,7 @@ import {
 	type UsageTotals,
 } from "./list-agents.ts";
 import { renderMonitor } from "./monitor.ts";
+import { quotaDatabasePath, readQuotaStates } from "./quota.ts";
 
 const DEFAULT_WIDTH = 80;
 const MIN_WIDTH = 40;
@@ -115,6 +116,7 @@ async function buildFrame(config: SwarmConfig, width: number, intervalSeconds: n
 			paused: false,
 			color: false,
 			usage: cache.usage,
+			providers: readQuotaStates(quotaDatabasePath(config.dataDir)),
 		});
 	} catch (caught) {
 		// A failing read still gets a frame: the footer carries the error.

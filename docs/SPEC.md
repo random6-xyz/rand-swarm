@@ -149,7 +149,9 @@ Supervisor (root conversation)
   subagents together — has in flight at once. `src/concurrency.ts` is a FIFO semaphore, and
   `limitModels()` in `src/models.ts` wraps the harness's `Models` so every provider request
   (`streamSimple`, `completeSimple`, deferred polls, codemode model tools) takes a slot and waits
-  its turn when all slots are busy instead of failing.
+  its turn when all slots are busy instead of failing. With `routing.candidates` configured,
+  `routeModels()` wraps `Models` instead and adds per-provider caps and candidate selection on
+  top of the global cap.
 - **After the first instruction the project agent runs on its own.** It picks the most valuable
   next change, briefs a subagent to do it in a Git worktree under a branch beside the project's
   checkout, checks the result and the pull request's state, merges it when green (if the project
@@ -206,16 +208,30 @@ Supervisor (root conversation)
 
 - One model request: Pi Durable's built-in retry — 5 attempts, 240 s idle timeout, exponential
   backoff from 2 s. Configured under `runtime` in `config.yaml`. The whole swarm's concurrent
-  model requests are capped by `runtime.maxConcurrentRequests` (FIFO queue, no failures).
+  model requests are capped by `runtime.maxConcurrentRequests` (FIFO queue, no failures), and each
+  provider additionally capped by `providers.<id>.maxConcurrent`.
+- **Provider routing and quota** (`src/routing.ts`, `src/quota.ts`): `routing.candidates` lists
+  `provider/model/thinkingLevel` entries with relative `weight`s. Every agent's requests —
+  supervisor, project, subagent, compaction — are routed per request by smooth weighted
+  round-robin over the currently usable candidates, rewriting the model and reasoning level.
+  Quota probes (`opencode-go`, `routerplus-pass`) run in the background and before a stale
+  snapshot is used; snapshots live in `data/quota.sqlite`. A provider with a usage window at or
+  below `reservePercent` is skipped until its reset time and the rest renormalise. A request that
+  fails before producing content fails over to the next candidate: authentication failures block
+  the provider until restart, quota/rate-limit answers cool it down for `quotaErrorCooldownMs`,
+  transient errors for `errorCooldownMs`. When no candidate is usable the request fails and the
+  normal retry/backoff/resume above applies.
 - When a run ends without an answer for a reason the swarm can act on (`model_error`,
   `no_model`, `interrupted`, `restart_limit`), it posts an `api_failure` notice to the
   conversation's Discord channel and **resumes the conversation after 5 minutes**, once it is
   idle. Restores are deduplicated by request id, so a resume never duplicates work.
-- **Authentication and quota failures are classified apart** (`classify()` in `src/agents.ts`).
-  A quota problem is waited out; an authentication problem is reported and **not** retried,
-  because a human has to fix it.
-- **No circuit breaker, no gateway, no provider fallback.** Pi Durable's retry plus the resume
-  above is the whole policy.
+- **Authentication and quota failures are classified apart** (`classify()` in
+  `src/failures.ts`, re-exported from `src/agents.ts`). A quota problem is waited out; an
+  authentication problem is reported and **not** retried, because a human has to fix it. The same
+  classification decides whether the router fails over to another provider.
+- **No separate gateway process.** Provider fallback is in-process in the `Models` proxy
+  (`src/models.ts`) with the routing/quota rules above; Pi Durable's retry plus the resume above
+  remain the outer policy when every candidate is unavailable.
 - A **second process is refused**: `data/swarm.lock` holds the owner's pid, and a live owner
   means the newcomer exits with status 3. A stale lock (owner gone) is taken over, so a crash
   never leaves a swarm that cannot start.
@@ -302,6 +318,9 @@ rand-swarm/
 │   ├── codemode.ts            # code mode only: the one tool the model is offered
 │   ├── config.ts              # config.yaml loading and validation
 │   ├── concurrency.ts         # the global API request semaphore
+│   ├── failures.ts            # authentication/usage/transient failure classification
+│   ├── quota.ts               # provider quota probes, SQLite snapshots, cooldowns
+│   ├── routing.ts             # weighted candidate selection and per-provider slots
 │   ├── discord.ts             # gateway + REST client, notices
 │   ├── list-agents.ts         # `swarm.sh agents`: the current agents and what they do
 │   ├── monitor.ts             # `swarm.sh monitor`: the live one-second frame
@@ -318,6 +337,7 @@ rand-swarm/
 │   └── subagent.md
 ├── test/
 │   ├── unit.test.ts           # pure parts, `npm test`
+│   ├── routing.test.ts        # routing, quota adapters, failover, `npm test`
 │   ├── discord.test.ts        # fake gateway and REST, `npm test`
 │   ├── probe.mts              # end-to-end against the real model
 │   ├── shape.mts              # what each conversation is actually offered

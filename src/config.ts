@@ -63,6 +63,51 @@ export interface ProjectConfig {
 	channelId?: string;
 }
 
+/** One provider's request cap and quota check. */
+export interface ProviderConfig {
+	/** Most requests in flight to this provider at once. Absent: `runtime.maxConcurrentRequests`. */
+	maxConcurrent?: number;
+	quota?: QuotaConfig;
+}
+
+/** How to read a provider's remaining quota. `off` keeps the provider unmonitored. */
+export type QuotaConfig =
+	| { kind: "off" }
+	| {
+			kind: "opencode-go" | "routerplus-pass";
+			url: string;
+			/** Key literal or `$VAR`; absent: the provider's `apiKey` in models.json. */
+			apiKey?: string;
+			/** Only these usage windows count; absent counts every window the response carries. */
+			windows?: string[];
+			/** A window at or below this remaining percent counts as exhausted. */
+			reservePercent: number;
+			timeoutMs: number;
+		};
+
+/** One model a routed request may go to, with its share of the traffic. */
+export interface RouteCandidate {
+	provider: string;
+	model: string;
+	thinkingLevel: ThinkingLevel;
+	/** Relative share among the available candidates. */
+	weight: number;
+}
+
+/** Provider routing: which candidates serve requests, and how fast quota is re-checked. */
+export interface RoutingConfig {
+	/** Empty disables routing: every request uses the conversation's model. */
+	candidates: RouteCandidate[];
+	/** How often every configured provider's quota is probed in the background. */
+	quotaPollIntervalMs: number;
+	/** How long a quota snapshot is reused before a request forces a fresh probe. */
+	quotaCacheTtlMs: number;
+	/** How long a provider that failed transiently is skipped. */
+	errorCooldownMs: number;
+	/** How long a provider that answered with a quota/rate-limit error is skipped. */
+	quotaErrorCooldownMs: number;
+}
+
 export interface SwarmConfig {
 	/** Absolute path of the file this came from. */
 	source: string;
@@ -103,6 +148,10 @@ export interface SwarmConfig {
 	};
 	/** Per-model compaction thresholds as percentages of the model's context window. */
 	compaction: CompactionConfig;
+	/** Per-provider concurrency caps and quota probes, keyed by provider id. */
+	providers: Record<string, ProviderConfig>;
+	/** Provider/model/thinking-level candidates and their request shares. */
+	routing: RoutingConfig;
 	/** Provider and model definitions: rand-swarm's own models.json, never the Pi agent's. */
 	modelsPath: string;
 }
@@ -238,6 +287,113 @@ function compaction(source: Mapping): CompactionConfig {
 		}
 		result.models[key] = entry;
 	}
+	return result;
+}
+
+function quotaConfig(raw: unknown, base: string): QuotaConfig {
+	if (!isMapping(raw)) fail(`config: "${base}" must be a mapping`);
+	const kind = optional({ quota: raw }, "quota.kind");
+	if (kind === undefined) fail(`config: "${base}.kind" is required (use off, opencode-go or routerplus-pass)`);
+	if (kind === "off") return { kind: "off" };
+	if (kind !== "opencode-go" && kind !== "routerplus-pass") {
+		fail(`config: "${base}.kind" must be one of off, opencode-go, routerplus-pass`);
+	}
+	const url = required({ quota: raw }, "quota.url");
+	if (!/^https?:\/\//.test(url)) fail(`config: "${base}.url" must be an http(s) URL`);
+	const apiKey = optional({ quota: raw }, "quota.apiKey");
+	const rawWindows = raw.windows;
+	let windows: string[] | undefined;
+	if (rawWindows !== undefined && rawWindows !== null) {
+		if (!Array.isArray(rawWindows) || rawWindows.some((entry) => typeof entry !== "string" || entry.trim() === "")) {
+			fail(`config: "${base}.windows" must be a list of non-empty strings`);
+		}
+		windows = (rawWindows as string[]).map((entry) => entry.trim());
+	}
+	const reserveRaw = raw.reservePercent;
+	const reservePercent = reserveRaw === undefined || reserveRaw === null ? 0 : percentOf(reserveRaw, `${base}.reservePercent`, true);
+	const timeoutRaw = raw.timeoutMs;
+	let timeoutMs = 15_000;
+	if (timeoutRaw !== undefined && timeoutRaw !== null) {
+		if (typeof timeoutRaw !== "number" || !Number.isInteger(timeoutRaw) || timeoutRaw < 100) {
+			fail(`config: "${base}.timeoutMs" must be an integer of 100 or more`);
+		}
+		timeoutMs = timeoutRaw;
+	}
+	return {
+		kind,
+		url,
+		...(apiKey !== undefined ? { apiKey } : {}),
+		...(windows !== undefined ? { windows } : {}),
+		reservePercent,
+		timeoutMs,
+	};
+}
+
+function providers(source: Mapping): Record<string, ProviderConfig> {
+	const raw = source.providers;
+	if (raw === undefined || raw === null) return {};
+	if (!isMapping(raw)) fail(`config: "providers" must be a mapping`);
+	const result: Record<string, ProviderConfig> = {};
+	for (const [name, value] of Object.entries(raw)) {
+		if (!isMapping(value)) fail(`config: "providers.${name}" must be a mapping`);
+		const entry: ProviderConfig = {};
+		const maxRaw = value.maxConcurrent;
+		if (maxRaw !== undefined && maxRaw !== null) {
+			if (typeof maxRaw !== "number" || !Number.isInteger(maxRaw) || maxRaw < 1) {
+				fail(`config: "providers.${name}.maxConcurrent" must be an integer of 1 or more`);
+			}
+			entry.maxConcurrent = maxRaw;
+		}
+		if (value.quota !== undefined && value.quota !== null) {
+			entry.quota = quotaConfig(value.quota, `providers.${name}.quota`);
+		}
+		result[name] = entry;
+	}
+	return result;
+}
+
+function routing(source: Mapping): RoutingConfig {
+	const defaults: RoutingConfig = {
+		candidates: [],
+		quotaPollIntervalMs: 60_000,
+		quotaCacheTtlMs: 30_000,
+		errorCooldownMs: 30_000,
+		quotaErrorCooldownMs: 60_000,
+	};
+	const raw = source.routing;
+	if (raw === undefined || raw === null) return defaults;
+	if (!isMapping(raw)) fail(`config: "routing" must be a mapping`);
+	const scoped: Mapping = { routing: raw };
+	const result: RoutingConfig = {
+		candidates: [],
+		quotaPollIntervalMs: number(scoped, "routing.quotaPollIntervalMs", defaults.quotaPollIntervalMs),
+		quotaCacheTtlMs: number(scoped, "routing.cacheTtlMs", defaults.quotaCacheTtlMs),
+		errorCooldownMs: number(scoped, "routing.errorCooldownMs", defaults.errorCooldownMs),
+		quotaErrorCooldownMs: number(scoped, "routing.quotaErrorCooldownMs", defaults.quotaErrorCooldownMs),
+	};
+	const rawCandidates = raw.candidates;
+	if (rawCandidates === undefined || rawCandidates === null) return result;
+	if (!Array.isArray(rawCandidates)) fail(`config: "routing.candidates" must be a list`);
+	rawCandidates.forEach((value, index) => {
+		const base = `routing.candidates[${index}]`;
+		if (!isMapping(value)) fail(`config: "${base}" must be a mapping`);
+		const entry: Mapping = { candidate: value };
+		const provider = required(entry, "candidate.provider");
+		const model = required(entry, "candidate.model");
+		const thinking = (optional(entry, "candidate.thinkingLevel") ?? "high") as ThinkingLevel;
+		if (!THINKING_LEVELS.includes(thinking)) {
+			fail(`config: "${base}.thinkingLevel" must be one of ${THINKING_LEVELS.join(", ")}`);
+		}
+		const weightRaw = value.weight;
+		let weight = 1;
+		if (weightRaw !== undefined && weightRaw !== null) {
+			if (typeof weightRaw !== "number" || !Number.isFinite(weightRaw) || weightRaw <= 0) {
+				fail(`config: "${base}.weight" must be a number above 0`);
+			}
+			weight = weightRaw;
+		}
+		result.candidates.push({ provider, model, thinkingLevel: thinking, weight });
+	});
 	return result;
 }
 
@@ -393,6 +549,8 @@ export function loadConfig(explicit?: string): SwarmConfig {
 			maxConcurrentRequests: positiveInt(parsed, "runtime.maxConcurrentRequests", 8),
 		},
 		compaction: compaction(parsed),
+		providers: providers(parsed),
+		routing: routing(parsed),
 		modelsPath,
 	};
 

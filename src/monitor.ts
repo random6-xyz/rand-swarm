@@ -7,6 +7,7 @@
  */
 import { existsSync } from "node:fs";
 import { loadConfig } from "./config.ts";
+import { quotaDatabasePath, readQuotaStates, type ProviderQuotaState } from "./quota.ts";
 import {
 	collectAgents,
 	countAgents,
@@ -33,6 +34,8 @@ export interface MonitorState {
 	paused: boolean;
 	color: boolean;
 	usage?: UsageTotals;
+	/** Persisted provider quota snapshots, when quota probing is configured. */
+	providers?: ProviderQuotaState[];
 	error?: string;
 }
 
@@ -99,6 +102,25 @@ export function renderMonitor(state: MonitorState): string[] {
 			: line3,
 	);
 
+	// Provider quota line: remaining percent, and why a provider is currently skipped.
+	if (state.providers && state.providers.length > 0) {
+		const parts = state.providers.map((provider) => {
+			const remaining =
+				provider.windows.length > 0 ? Math.min(...provider.windows.map((window) => window.remainingPercent)) : undefined;
+			let text = provider.provider;
+			if (remaining !== undefined) text += ` ${Math.round(remaining)}% left`;
+			if (provider.exhaustedUntil !== undefined && provider.exhaustedUntil > now) {
+				text += ` exhausted until ${new Date(provider.exhaustedUntil).toISOString().slice(11, 16)}Z`;
+			} else if (provider.cooldownUntil !== undefined && provider.cooldownUntil > now) {
+				text += ` cooldown ${Math.max(0, Math.round((provider.cooldownUntil - now) / 1000))}s`;
+			} else if (provider.lastError) {
+				text += ` probe error`;
+			}
+			return text;
+		});
+		lines.push(truncate(`quota ${parts.join(" · ")}`, width));
+	}
+
 	lines.push(dim("─".repeat(width)));
 
 	// The table: header plus one line per row.
@@ -110,8 +132,8 @@ export function renderMonitor(state: MonitorState): string[] {
 		const text = truncate(`! ${rowFailureLabel(row)}: last failure: ${row.failure}`, width);
 		return paint(text, "31", color);
 	});
-	// Fixed chrome: 3 header lines + separator + table header + separator + failures + separator + footer.
-	const fixed = 3 + 1 + 1 + 1 + failureLines.length + 1 + 1;
+	// Fixed chrome: header lines + optional quota line + separators + table header + failures + footer.
+	const fixed = 3 + (state.providers && state.providers.length > 0 ? 1 : 0) + 1 + 1 + 1 + failureLines.length + 1 + 1;
 	const rowBudget = Math.max(0, state.height - fixed);
 	let shown = rowLines;
 	if (rowLines.length > rowBudget) {
@@ -212,6 +234,7 @@ async function main(): Promise<void> {
 			paused,
 			color,
 			usage,
+			providers: readQuotaStates(quotaDatabasePath(config.dataDir)),
 			error,
 		});
 		// Home the cursor, paint every line with its own clear-to-EOL, clear the rest of the screen.
@@ -232,6 +255,7 @@ async function main(): Promise<void> {
 			paused: false,
 			color: false,
 			usage,
+			providers: readQuotaStates(quotaDatabasePath(config.dataDir)),
 		}).join("\n")}\n`);
 		return;
 	}

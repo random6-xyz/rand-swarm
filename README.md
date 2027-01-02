@@ -185,6 +185,52 @@ percentages so they scale to whatever window a model declares:
 - The resolved thresholds are logged at startup, e.g.
   `compaction openkodo/deepseek-v4.1-flash-1214: compact at 37.5% (375000 tokens), ...`
 
+## Provider routing and quota
+
+The swarm can spread model requests across several `provider/model/thinkingLevel` candidates and
+fail over when one provider runs out of quota. Configure it in `config.yaml`:
+
+```yaml
+providers:
+  openkodo:
+    maxConcurrent: 2          # per-provider request cap
+    quota:
+      kind: opencode-go
+      url: https://opencode.ai/inference/go/v1/usage
+  routerplus:
+    maxConcurrent: 3
+    quota:
+      kind: routerplus-pass
+      url: https://api.routerplus.com/v1/usage/t3code
+      windows: [pass]         # RouterPlus Pass monthly window
+
+routing:
+  candidates:
+    - { provider: openkodo, model: deepseek-v4.1-flash-1214, thinkingLevel: high, weight: 3 }
+    - { provider: routerplus, model: deepseek/deepseek-v4.1-flash-1214, thinkingLevel: high, weight: 1 }
+  quotaPollIntervalMs: 60000
+  cacheTtlMs: 30000
+```
+
+- Routing applies to every agent (supervisor, project, subagent) at request time. The
+  conversation's own `model`/`thinkingLevel` stays stored, but the router selects a candidate per
+  request and rewrites the model and thinking level. Weights use smooth weighted round-robin
+  among the candidates that are currently usable, so a 3:1 split produces `A A B A ...`.
+- `providers.<id>.maxConcurrent` caps how many requests may be in flight to that provider; the
+  swarm-wide `runtime.maxConcurrentRequests` still caps the total. Requests queue (FIFO) instead
+  of failing.
+- Quota probes read OpenCode Go's `rolling`/`weekly`/`monthly` windows (remaining = 100 − percent)
+  and RouterPlus Pass windows (`pass`, `pass-first-day`, ...). A provider whose remaining quota
+  reaches `reservePercent` (default 0) is skipped until the latest reset time among its exhausted
+  windows; the remaining candidates take its share. Snapshot state and reset times live in
+  `data/quota.sqlite`, survive restarts, and appear on the monitor's `quota ...` line.
+- A failed request is retried on the next candidate before any content is produced: rate-limit /
+  quota errors cool the provider down for `quotaErrorCooldownMs`, transient errors for
+  `errorCooldownMs`, and authentication failures block it until restart. If every candidate is
+  unavailable the request fails so Pi Durable's retry/backoff and the 5-minute resume apply.
+- `models.json` supplies each provider's key through its `apiKey` (`$OPENKODO_API_KEY`,
+  `$ROUTERPLUS_API_KEY`); `providers.<id>.quota.apiKey` can override it for the probe.
+
 ## Develop
 
 ```bash

@@ -27,7 +27,11 @@ import { CodingTools } from "@earendil-works/pi-durable/tools";
 import type { SwarmConfig } from "./config.ts";
 import { resolveCompaction } from "./compaction.ts";
 import { Discord, postNotice, type Notice } from "./discord.ts";
-import { createModels, limitModels } from "./models.ts";
+import { classify } from "./failures.ts";
+import { createModels, limitModels, routeModels } from "./models.ts";
+import type { Router } from "./routing.ts";
+
+export { classify } from "./failures.ts";
 import { configureProjectConversation, createProjectConversation, readPrompt } from "./provision.ts";
 import { createSkillsExtension } from "./skills.ts";
 import {
@@ -56,19 +60,6 @@ const NOTICE_WINDOW_MS = 5 * 60_000;
 
 /** Run failures worth a notice and a resume; provider trouble and work a restart cut off. */
 const RECOVERABLE = new Set(["model_error", "no_model", "interrupted", "restart_limit"]);
-
-/**
- * What kind of provider failure this is. Authentication and quota problems look the same in a
- * run's ending, but only one of them is fixed by waiting, so the detail text decides.
- */
-export function classify(reason: string, detail: string | undefined): "authentication" | "usage" | "other" {
-	const text = `${reason} ${detail ?? ""}`.toLowerCase();
-	if (/unauthor|authentic|invalid[_ ]?api[_ ]?key|401|403|no_model|model.{0,20}not.{0,20}(found|available)|permission/.test(text)) {
-		return "authentication";
-	}
-	if (/quota|insufficient|rate.?limit|429|too many|balance|credit|payment|billing|capacity/.test(text)) return "usage";
-	return "other";
-}
 
 /**
  * What a project agent is told when a pull request's checks have settled. The message carries
@@ -119,6 +110,7 @@ export class Swarm {
 	/** The last PR fingerprint nudged per `project:pr`: one message per commit and check state. */
 	private readonly prNudges = new Map<string, string>();
 	private sweeper: ReturnType<typeof setInterval> | undefined;
+	private router: Router | undefined;
 	private stopping = false;
 
 	constructor(options: SwarmOptions) {
@@ -137,9 +129,10 @@ export class Swarm {
 
 	async start(): Promise<void> {
 		const { config } = this;
-		const models = await createModels(config);
+		const models = await createModels(config, this.log);
 		const compaction = resolveCompaction(config.compaction, models.models);
 		const limiter = new Semaphore(config.runtime.maxConcurrentRequests);
+		this.router = models.router;
 		const storage = await openNodeSqliteStorage(config.database);
 
 		this.registry = createRegistry();
@@ -169,7 +162,7 @@ export class Swarm {
 		this.harness = await Harness.open(
 			storage,
 			{
-				models: limitModels(models.models, limiter),
+				models: models.router ? routeModels(models.models, models.router) : limitModels(models.models, limiter),
 				registry: this.registry,
 				settings: {
 					retry: {
@@ -197,6 +190,7 @@ export class Swarm {
 			if (end.kind === "failed") this.log(`harness closed after a failure: ${String(end.error)}`);
 		});
 		this.log(`at most ${config.runtime.maxConcurrentRequests} model request(s) in flight at once`);
+		for (const line of this.router?.summary() ?? []) this.log(line);
 		for (const line of compaction?.log ?? []) this.log(line);
 
 		await this.bootstrap(models);
@@ -226,6 +220,8 @@ export class Swarm {
 		this.sweeper = undefined;
 		if (this.ownsDiscord) this.discord?.stop();
 		await this.harness.close(BACKGROUND_CONTEXT).catch(() => undefined);
+		this.router?.close();
+		this.router = undefined;
 	}
 
 	// ---- conversations ------------------------------------------------------
@@ -560,7 +556,10 @@ export class Swarm {
 
 	/** Which agent this conversation is, for the prompt. Korean: the prompts are Korean. */
 	private async callerLine(conversationId: number): Promise<string | undefined> {
-		const limit = `전체 스웜의 동시 API 요청은 최대 ${this.config.runtime.maxConcurrentRequests}개다. 한도를 넘는 요청은 실패하지 않고 차례를 기다린다.`;
+		const routed = this.config.routing.candidates.length > 0
+			? ` 모델 요청은 설정된 provider/model/thinkingLevel 후보들에 가중치 비율로 분배되고, provider마다 동시 요청 한도가 있다. 남은 쿼터가 소진된 provider는 건너뛰고 다른 후보로 처리한다.`
+			: "";
+		const limit = `전체 스웜의 동시 API 요청은 최대 ${this.config.runtime.maxConcurrentRequests}개다. 한도를 넘는 요청은 실패하지 않고 차례를 기다린다.${routed}`;
 		if (conversationId === SUPERVISOR_CONVERSATION) return `너는 이 스웜의 슈퍼바이저다. ${limit}`;
 		const state: SwarmState = (await this.harness.snapshot(SwarmStateDoc, BACKGROUND_CONTEXT)) ?? emptyState();
 		const project = projectOfConversation(state, conversationId);
