@@ -133,7 +133,9 @@ export class Swarm {
 		const compaction = resolveCompaction(config.compaction, models.models);
 		const limiter = new Semaphore(config.runtime.maxConcurrentRequests);
 		this.router = models.router;
-		const storage = await openNodeSqliteStorage(config.database);
+		// The writer must outlast any transient read-path lock (monitor snapshots, `swarm.sh agents`)
+		// instead of closing the Harness on SQLite's 5s default.
+		const storage = await openNodeSqliteStorage(config.database, { busyTimeoutMs: 30_000 });
 
 		this.registry = createRegistry();
 

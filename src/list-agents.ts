@@ -85,8 +85,10 @@ export interface CollectOptions {
 	usage?: boolean;
 }
 
+export type AgentStorage = Awaited<ReturnType<typeof openNodeSqliteStorage>>;
+
 /** Read one document's current value from the storage, if it exists. */
-async function readDocument<T>(storage: Awaited<ReturnType<typeof openNodeSqliteStorage>>, address: DocumentAddress): Promise<T | undefined> {
+async function readDocument<T>(storage: AgentStorage, address: DocumentAddress): Promise<T | undefined> {
 	const record = await storage.findDocument(address, "current", BACKGROUND_CONTEXT);
 	if (!record) return undefined;
 	const document = await storage.document(record.id, "current", BACKGROUND_CONTEXT);
@@ -163,7 +165,7 @@ export function entryTimestamp(entry: { model?: readonly unknown[] } | undefined
 
 /** The moment a busy conversation woke from idle: its run's first entry, else the live task's start. */
 async function wakeTime(
-	storage: Awaited<ReturnType<typeof openNodeSqliteStorage>>,
+	storage: AgentStorage,
 	firstEntryId: number | undefined,
 	fallback: number | undefined,
 ): Promise<number | undefined> {
@@ -177,7 +179,7 @@ async function wakeTime(
 
 /** Sum every conversation's `pi.usage` document into tokens and cost. */
 async function collectUsage(
-	storage: Awaited<ReturnType<typeof openNodeSqliteStorage>>,
+	storage: AgentStorage,
 	conversations: ConversationRecord[],
 ): Promise<UsageTotals> {
 	let tokens = 0;
@@ -194,121 +196,60 @@ async function collectUsage(
 	return { tokens, cost };
 }
 
-/** Read the swarm's state and build the current agent list. */
-export async function collectAgents(database: string, options: CollectOptions = {}): Promise<AgentReport> {
-	const storage = await openNodeSqliteStorage(database);
-	try {
-		const state = await readDocument<{ projects?: Record<string, ProjectRecord>; lastSweep?: string }>(storage, {
-			kind: "swarm.state",
-			scope: { kind: "session" },
+/** Read the swarm's state and build the current agent list through one already-open storage. */
+export async function collectAgentsFromStorage(storage: AgentStorage, database: string, options: CollectOptions = {}): Promise<AgentReport> {
+	const state = await readDocument<{ projects?: Record<string, ProjectRecord>; lastSweep?: string }>(storage, {
+		kind: "swarm.state",
+		scope: { kind: "session" },
+	});
+	const projects = Object.values(state?.projects ?? {});
+
+	const conversations = await scanAll<ConversationRecord>((cursor) => storage.scanConversations({}, 200, cursor, BACKGROUND_CONTEXT));
+	const running = await scanAll<TaskView>(
+		(cursor) => storage.scanTasks({ status: "running" }, 200, cursor, BACKGROUND_CONTEXT) as unknown as Promise<Page<TaskView, Cursor>>,
+	);
+	const waiting = await scanAll<TaskView>(
+		(cursor) => storage.scanTasks({ status: "waiting" }, 200, cursor, BACKGROUND_CONTEXT) as unknown as Promise<Page<TaskView, Cursor>>,
+	);
+	const activityByConversation = summarizeActivity(running, waiting);
+
+	const projectByConversation = new Map<number, ProjectRecord>();
+	for (const project of projects) {
+		if (project.conversationId !== undefined) projectByConversation.set(project.conversationId, project);
+	}
+
+	const rows: AgentRow[] = [];
+	let finishedSubagents = 0;
+	for (const conversation of conversations) {
+		const id = conversation.id as unknown as number;
+		const live = await readDocument<LiveValue>(storage, {
+			kind: "pi.live",
+			scope: { kind: "conversation", conversationId: conversation.id },
 		});
-		const projects = Object.values(state?.projects ?? {});
+		const queued = (await storage.scanSubmissions({ conversationId: conversation.id, status: "queued" }, 50, undefined, BACKGROUND_CONTEXT)).items.length;
+		const placed = (await storage.scanSubmissions({ conversationId: conversation.id, status: "placed" }, 50, undefined, BACKGROUND_CONTEXT)).items.length;
+		const busy = live?.run !== undefined;
+		const turns = live?.run?.turns;
+		const activity = activityByConversation.get(id);
+		// Age counts from the moment the agent woke from idle (the run's first entry), not
+		// from the current activity; idle agents have no age.
+		const since = busy ? await wakeTime(storage, live?.run?.first, activity?.since) : undefined;
+		const activityFields = {
+			...(activityText(activity) ? { activity: activityText(activity)! } : {}),
+			...(since !== undefined ? { since } : {}),
+		};
+		// `nothing_to_answer` is a benign continue with nothing to answer, not a failure.
+		const failure =
+			live?.runFailure && live.runFailure.reason !== "nothing_to_answer"
+				? `${live.runFailure.reason}${live.runFailure.detail ? `: ${live.runFailure.detail}` : ""}`
+				: undefined;
 
-		const conversations = await scanAll<ConversationRecord>((cursor) => storage.scanConversations({}, 200, cursor, BACKGROUND_CONTEXT));
-		const running = await scanAll<TaskView>(
-			(cursor) => storage.scanTasks({ status: "running" }, 200, cursor, BACKGROUND_CONTEXT) as unknown as Promise<Page<TaskView, Cursor>>,
-		);
-		const waiting = await scanAll<TaskView>(
-			(cursor) => storage.scanTasks({ status: "waiting" }, 200, cursor, BACKGROUND_CONTEXT) as unknown as Promise<Page<TaskView, Cursor>>,
-		);
-		const activityByConversation = summarizeActivity(running, waiting);
-
-		const projectByConversation = new Map<number, ProjectRecord>();
-		for (const project of projects) {
-			if (project.conversationId !== undefined) projectByConversation.set(project.conversationId, project);
-		}
-
-		const rows: AgentRow[] = [];
-		let finishedSubagents = 0;
-		for (const conversation of conversations) {
-			const id = conversation.id as unknown as number;
-			const live = await readDocument<LiveValue>(storage, {
-				kind: "pi.live",
-				scope: { kind: "conversation", conversationId: conversation.id },
-			});
-			const queued = (await storage.scanSubmissions({ conversationId: conversation.id, status: "queued" }, 50, undefined, BACKGROUND_CONTEXT)).items.length;
-			const placed = (await storage.scanSubmissions({ conversationId: conversation.id, status: "placed" }, 50, undefined, BACKGROUND_CONTEXT)).items.length;
-			const busy = live?.run !== undefined;
-			const turns = live?.run?.turns;
-			const activity = activityByConversation.get(id);
-			// Age counts from the moment the agent woke from idle (the run's first entry), not
-			// from the current activity; idle agents have no age.
-			const since = busy ? await wakeTime(storage, live?.run?.first, activity?.since) : undefined;
-			const activityFields = {
-				...(activityText(activity) ? { activity: activityText(activity)! } : {}),
-				...(since !== undefined ? { since } : {}),
-			};
-			// `nothing_to_answer` is a benign continue with nothing to answer, not a failure.
-			const failure =
-				live?.runFailure && live.runFailure.reason !== "nothing_to_answer"
-					? `${live.runFailure.reason}${live.runFailure.detail ? `: ${live.runFailure.detail}` : ""}`
-					: undefined;
-
-			if (id === (ROOT_CONVERSATION_ID as unknown as number)) {
-				rows.push({
-					kind: "supervisor",
-					label: "supervisor",
-					conversationId: id,
-					projectLabel: "supervisor",
-					busy,
-					...(turns !== undefined ? { turns } : {}),
-					...activityFields,
-					...(failure ? { failure } : {}),
-					queued,
-					placed,
-				});
-				continue;
-			}
-			const project = projectByConversation.get(id);
-			if (project) {
-				rows.push({
-					kind: "project",
-					label: project.id,
-					conversationId: id,
-					project,
-					projectLabel: project.id,
-					busy,
-					...(turns !== undefined ? { turns } : {}),
-					...activityFields,
-					...(failure ? { failure } : {}),
-					queued,
-					placed,
-				});
-				continue;
-			}
-			// Everything else is a task-owned subagent conversation. Finished ones are history;
-			// only the active ones belong in the list.
-			if (!busy && queued === 0 && placed === 0) {
-				finishedSubagents += 1;
-				continue;
-			}
-			const owner = conversation.owner;
-			const parent = owner ? projectByConversation.get(owner.conversationId as unknown as number) : undefined;
-			const info = await readDocument<SubagentInfo>(storage, {
-				kind: "swarm.subagent",
-				scope: { kind: "conversation", conversationId: conversation.id },
-			});
-			const parentId = owner ? (owner.conversationId as unknown as number) : undefined;
-			const projectLabel =
-				parent?.id ?? (parentId === (ROOT_CONVERSATION_ID as unknown as number) ? "sup" : info?.projectId ?? "?");
-			// Existing documents created before `title` became required may have no title: derive
-			// one from the anchor task's brief so the monitor never falls back to a bare "sub".
-			const anchorId = info?.taskId ?? (owner?.taskId !== undefined ? Number(owner.taskId) : undefined);
-			let title = info?.title;
-			if (!title && anchorId !== undefined) {
-				const record = await storage.task(anchorId as never, BACKGROUND_CONTEXT);
-				const input = record?.input as { task?: unknown } | undefined;
-				title = deriveTitle(typeof input?.task === "string" ? input.task : undefined, anchorId);
-			}
+		if (id === (ROOT_CONVERSATION_ID as unknown as number)) {
 			rows.push({
-				kind: "subagent",
-				label: "subagent",
+				kind: "supervisor",
+				label: "supervisor",
 				conversationId: id,
-				projectLabel,
-				...(parent ? { project: parent } : {}),
-				...(parentId !== undefined ? { parentConversationId: parentId } : {}),
-				...(owner ? { taskId: owner.taskId } : {}),
-				...(title ? { title } : {}),
+				projectLabel: "supervisor",
 				busy,
 				...(turns !== undefined ? { turns } : {}),
 				...activityFields,
@@ -316,40 +257,152 @@ export async function collectAgents(database: string, options: CollectOptions = 
 				queued,
 				placed,
 			});
+			continue;
 		}
-
-		// Supervisor first, then each project with its active subagents directly underneath.
-		const projectRank = new Map<number, number>();
-		[...projectByConversation.keys()].sort((a, b) => a - b).forEach((id, index) => projectRank.set(id, index + 1));
-		const order = (row: AgentRow): [number, number, number] => {
-			if (row.kind === "supervisor") return [0, 0, 0];
-			if (row.kind === "project") return [projectRank.get(row.conversationId) ?? 999, 0, row.conversationId];
-			const parentId = row.parentConversationId;
-			const rank = parentId === (ROOT_CONVERSATION_ID as unknown as number) ? 0 : (projectRank.get(parentId ?? -1) ?? 999);
-			return [rank, 1, row.conversationId];
-		};
-		rows.sort((a, b) => {
-			const [ak, ap, as] = order(a);
-			const [bk, bp, bs] = order(b);
-			return ak - bk || ap - bp || as - bs;
+		const project = projectByConversation.get(id);
+		if (project) {
+			rows.push({
+				kind: "project",
+				label: project.id,
+				conversationId: id,
+				project,
+				projectLabel: project.id,
+				busy,
+				...(turns !== undefined ? { turns } : {}),
+				...activityFields,
+				...(failure ? { failure } : {}),
+				queued,
+				placed,
+			});
+			continue;
+		}
+		// Everything else is a task-owned subagent conversation. Finished ones are history;
+		// only the active ones belong in the list.
+		if (!busy && queued === 0 && placed === 0) {
+			finishedSubagents += 1;
+			continue;
+		}
+		const owner = conversation.owner;
+		const parent = owner ? projectByConversation.get(owner.conversationId as unknown as number) : undefined;
+		const info = await readDocument<SubagentInfo>(storage, {
+			kind: "swarm.subagent",
+			scope: { kind: "conversation", conversationId: conversation.id },
 		});
-
-		for (const row of rows) {
-			if (row.kind !== "project") continue;
-			row.subagents = rows.filter((child) => child.kind === "subagent" && child.parentConversationId === row.conversationId).length;
+		const parentId = owner ? (owner.conversationId as unknown as number) : undefined;
+		const projectLabel =
+			parent?.id ?? (parentId === (ROOT_CONVERSATION_ID as unknown as number) ? "sup" : info?.projectId ?? "?");
+		// Existing documents created before `title` became required may have no title: derive
+		// one from the anchor task's brief so the monitor never falls back to a bare "sub".
+		const anchorId = info?.taskId ?? (owner?.taskId !== undefined ? Number(owner.taskId) : undefined);
+		let title = info?.title;
+		if (!title && anchorId !== undefined) {
+			const record = await storage.task(anchorId as never, BACKGROUND_CONTEXT);
+			const input = record?.input as { task?: unknown } | undefined;
+			title = deriveTitle(typeof input?.task === "string" ? input.task : undefined, anchorId);
 		}
+		rows.push({
+			kind: "subagent",
+			label: "subagent",
+			conversationId: id,
+			projectLabel,
+			...(parent ? { project: parent } : {}),
+			...(parentId !== undefined ? { parentConversationId: parentId } : {}),
+			...(owner ? { taskId: owner.taskId } : {}),
+			...(title ? { title } : {}),
+			busy,
+			...(turns !== undefined ? { turns } : {}),
+			...activityFields,
+			...(failure ? { failure } : {}),
+			queued,
+			placed,
+		});
+	}
 
-		const report: AgentReport = {
-			database,
-			rows,
-			finishedSubagents,
-			generating: running.filter((task) => task.kind === "pi.generation").length,
-			...(state?.lastSweep ? { lastSweep: String(state.lastSweep) } : {}),
-		};
-		if (options.usage) report.usage = await collectUsage(storage, conversations);
-		return report;
+	// Supervisor first, then each project with its active subagents directly underneath.
+	const projectRank = new Map<number, number>();
+	[...projectByConversation.keys()].sort((a, b) => a - b).forEach((id, index) => projectRank.set(id, index + 1));
+	const order = (row: AgentRow): [number, number, number] => {
+		if (row.kind === "supervisor") return [0, 0, 0];
+		if (row.kind === "project") return [projectRank.get(row.conversationId) ?? 999, 0, row.conversationId];
+		const parentId = row.parentConversationId;
+		const rank = parentId === (ROOT_CONVERSATION_ID as unknown as number) ? 0 : (projectRank.get(parentId ?? -1) ?? 999);
+		return [rank, 1, row.conversationId];
+	};
+	rows.sort((a, b) => {
+		const [ak, ap, as] = order(a);
+		const [bk, bp, bs] = order(b);
+		return ak - bk || ap - bp || as - bs;
+	});
+
+	for (const row of rows) {
+		if (row.kind !== "project") continue;
+		row.subagents = rows.filter((child) => child.kind === "subagent" && child.parentConversationId === row.conversationId).length;
+	}
+
+	const report: AgentReport = {
+		database,
+		rows,
+		finishedSubagents,
+		generating: running.filter((task) => task.kind === "pi.generation").length,
+		...(state?.lastSweep ? { lastSweep: String(state.lastSweep) } : {}),
+	};
+	if (options.usage) report.usage = await collectUsage(storage, conversations);
+	return report;
+}
+
+/** Read the swarm's state and build the current agent list. */
+export async function collectAgents(database: string, options: CollectOptions = {}): Promise<AgentReport> {
+	const storage = await openNodeSqliteStorage(database);
+	try {
+		return await collectAgentsFromStorage(storage, database, options);
 	} finally {
 		await storage.close(BACKGROUND_CONTEXT);
+	}
+}
+
+/**
+ * Long-lived read path for the monitor loops. Opening and closing the storage on every frame made
+ * the monitor a second writer: each open ran the migration transaction and each close ran
+ * `PRAGMA wal_checkpoint(TRUNCATE)`, which competed with the Harness and failed it with
+ * "database is locked". One connection for the process keeps the monitor out of the writer's way.
+ */
+export class AgentReader {
+	private readonly database: string;
+	private storage: AgentStorage | undefined;
+	private opening: Promise<AgentStorage> | undefined;
+
+	constructor(database: string) {
+		this.database = database;
+	}
+
+	async read(options: CollectOptions = {}): Promise<AgentReport> {
+		const storage = await this.open();
+		return collectAgentsFromStorage(storage, this.database, options);
+	}
+
+	private open(): Promise<AgentStorage> {
+		if (this.storage) return Promise.resolve(this.storage);
+		if (!this.opening) {
+			this.opening = openNodeSqliteStorage(this.database).then(
+				(storage) => {
+					this.storage = storage;
+					this.opening = undefined;
+					return storage;
+				},
+				(error) => {
+					this.opening = undefined;
+					throw error;
+				},
+			);
+		}
+		return this.opening;
+	}
+
+	async close(): Promise<void> {
+		if (this.opening) await this.opening.catch(() => undefined);
+		const storage = this.storage;
+		this.storage = undefined;
+		if (storage) await storage.close(BACKGROUND_CONTEXT).catch(() => undefined);
 	}
 }
 

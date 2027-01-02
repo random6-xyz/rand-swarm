@@ -11,7 +11,7 @@ import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { loadConfig, totalModelConcurrency, type SwarmConfig } from "./config.ts";
 import {
-	collectAgents,
+	AgentReader,
 	processStartMs,
 	readSwarmPid,
 	truncate,
@@ -88,13 +88,19 @@ interface FrameCache {
 }
 
 /** One monitor frame at `width`, with the usage totals cached for ten seconds like `monitor`. */
-async function buildFrame(config: SwarmConfig, width: number, intervalSeconds: number, cache: FrameCache): Promise<string[]> {
+async function buildFrame(
+	config: SwarmConfig,
+	reader: AgentReader,
+	width: number,
+	intervalSeconds: number,
+	cache: FrameCache,
+): Promise<string[]> {
 	const now = Date.now();
 	const wantUsage = cache.usage === undefined || now - cache.usageAt >= 10_000;
 	let lines: string[];
 	let error: string | undefined;
 	try {
-		const report = await collectAgents(config.database, { usage: wantUsage });
+		const report = await reader.read({ usage: wantUsage });
 		if (report.usage) {
 			cache.usage = report.usage;
 			cache.usageAt = now;
@@ -165,6 +171,7 @@ async function main(): Promise<void> {
 	const intervalMs = envInt("SWARM_MONITOR_INTERVAL_MS", DEFAULT_INTERVAL_MS, MIN_INTERVAL_MS, 3_600_000);
 	const intervalSeconds = Math.max(1, Math.round(intervalMs / 1000));
 	const cache: FrameCache = { usageAt: 0 };
+	const reader = new AgentReader(config.database);
 
 	const respond = (res: ServerResponse, status: number, headers: Record<string, string>, body: string, head: boolean): void => {
 		res.writeHead(status, { "Cache-Control": "no-store", ...headers });
@@ -183,7 +190,7 @@ async function main(): Promise<void> {
 			return;
 		}
 		const width = clampWidth(url.searchParams.get("w"));
-		const lines = await buildFrame(config, width, intervalSeconds, cache);
+		const lines = await buildFrame(config, reader, width, intervalSeconds, cache);
 		if (url.pathname === "/raw") {
 			respond(
 				res,
@@ -222,7 +229,7 @@ async function main(): Promise<void> {
 	});
 
 	const stop = (): void => {
-		server.close(() => process.exit(0));
+		server.close(() => void reader.close().finally(() => process.exit(0)));
 		// Do not wait for a slow reader to finish a request.
 		setTimeout(() => process.exit(0), 2000).unref();
 	};

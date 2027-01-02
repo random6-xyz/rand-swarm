@@ -9,7 +9,7 @@ import { existsSync } from "node:fs";
 import { loadConfig, totalModelConcurrency, type SwarmConfig } from "./config.ts";
 import { quotaDatabasePath, readQuotaStates, type ProviderQuotaState } from "./quota.ts";
 import {
-	collectAgents,
+	AgentReader,
 	countAgents,
 	formatAge,
 	formatAgentTable,
@@ -244,13 +244,14 @@ async function main(): Promise<void> {
 	let refreshing = false;
 	let stopped = false;
 	let timer: NodeJS.Timeout | undefined;
+	const reader = new AgentReader(config.database);
 
 	const refresh = async (now = Date.now()): Promise<void> => {
 		if (refreshing) return;
 		refreshing = true;
 		try {
 			const wantUsage = usage === undefined || now - usageAt >= 10_000;
-			const next = await collectAgents(config.database, { usage: wantUsage });
+			const next = await reader.read({ usage: wantUsage });
 			if (next.usage) {
 				usage = next.usage;
 				usageAt = now;
@@ -306,6 +307,7 @@ async function main(): Promise<void> {
 			usage,
 			providers: providerQuotaForMonitor(config),
 		}).join("\n")}\n`);
+		await reader.close();
 		return;
 	}
 
@@ -313,6 +315,7 @@ async function main(): Promise<void> {
 		if (stopped) return;
 		stopped = true;
 		if (timer !== undefined) clearInterval(timer);
+		void reader.close();
 		process.stdout.write("\x1b[?25h\x1b[?1049l");
 		if (process.stdin.isTTY) {
 			process.stdin.setRawMode(false);
