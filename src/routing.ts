@@ -58,6 +58,11 @@ export class Router {
 		this.now = options.now ?? Date.now;
 	}
 
+	/** The global semaphore limit (sum of enabled providers' caps when routed). */
+	get globalLimit(): number {
+		return this.global.limit;
+	}
+
 	close(): void {
 		this.quota.close();
 	}

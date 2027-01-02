@@ -147,8 +147,10 @@ agent opens and reviews the pull request, and `github`'s `pr_merge` refuses to r
 `enabled: true` (the default) per project lets it run; `enabled: false` makes the project do
 nothing at all — no project agent is created, its channel is ignored, and the idle pulse skips
 it. `recommendedParallelSubagents` (default 2) tells the project's scheduler how many subagents
-to run at once, and `runtime.maxConcurrentRequests` (default 8) caps how many model requests the
-whole swarm has in flight at once, queueing the rest instead of failing.
+to run at once. Each enabled provider's `maxConcurrent` caps how many model requests may be in
+flight to it, and the whole swarm's concurrency is the sum of the enabled providers' caps
+(default `runtime.maxConcurrentRequests` for providers that omit `maxConcurrent`), queueing the
+rest instead of failing.
 
 ## Compaction
 
@@ -227,9 +229,11 @@ routing:
   candidates of disabled providers are dropped with a boot log line; if every candidate is
   disabled the boot fails with a clear error. With routing off, an agent configured on a disabled
   provider fails at boot.
-- `providers.<id>.maxConcurrent` caps how many requests may be in flight to that provider; the
-  swarm-wide `runtime.maxConcurrentRequests` still caps the total. Requests queue (FIFO) instead
-  of failing.
+- `providers.<id>.maxConcurrent` caps how many requests may be in flight to that provider and the
+  swarm-wide total is the sum of the enabled candidates' provider caps (so per-provider caps are
+  the real limits, not an extra global bottleneck); without routing, `runtime.maxConcurrentRequests`
+  caps the total and is also the default for a provider without `maxConcurrent`. Requests queue
+  (FIFO) instead of failing.
 - Quota probes read OpenCode Go's `rolling`/`weekly`/`monthly` windows, OpenKodo's
   `window_5h`/`window_7d`/`monthly` windows (`api.openkodo.ai/api/plugin/usage`), and RouterPlus
   Pass windows (`pass`, `pass-first-day`, ...), all with remaining = 100 − used percent. A provider whose remaining quota

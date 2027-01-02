@@ -460,6 +460,29 @@ function projects(source: Mapping, baseDir: string, baseBranch: string): Project
 	return result;
 }
 
+/** A provider's effective request cap: its own maxConcurrent, else the runtime default. */
+export function effectiveProviderLimit(config: SwarmConfig, provider: string): number {
+	return config.providers[provider]?.maxConcurrent ?? config.runtime.maxConcurrentRequests;
+}
+
+/**
+ * Total model request concurrency the swarm can have in flight: with routing configured, the sum
+ * of the enabled candidates' provider caps (a disabled provider contributes nothing); without
+ * routing, the single runtime cap.
+ */
+export function totalModelConcurrency(config: SwarmConfig): number {
+	if (config.routing.candidates.length === 0) return config.runtime.maxConcurrentRequests;
+	const providers = new Set<string>();
+	for (const candidate of config.routing.candidates) {
+		if (config.providers[candidate.provider]?.enabled === false) continue;
+		providers.add(candidate.provider);
+	}
+	if (providers.size === 0) return config.runtime.maxConcurrentRequests;
+	let total = 0;
+	for (const provider of providers) total += effectiveProviderLimit(config, provider);
+	return total;
+}
+
 export function resolveConfigPath(explicit?: string): string {
 	if (explicit) return resolve(explicit);
 	const fromEnv = process.env.SWARM_CONFIG?.trim();

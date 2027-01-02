@@ -189,7 +189,7 @@ export class Swarm {
 		this.harness.closed.then((end) => {
 			if (end.kind === "failed") this.log(`harness closed after a failure: ${String(end.error)}`);
 		});
-		this.log(`at most ${config.runtime.maxConcurrentRequests} model request(s) in flight at once`);
+		this.log(`at most ${this.router?.globalLimit ?? config.runtime.maxConcurrentRequests} model request(s) in flight at once`);
 		for (const line of this.router?.summary() ?? []) this.log(line);
 		for (const line of compaction?.log ?? []) this.log(line);
 
@@ -559,7 +559,7 @@ export class Swarm {
 		const routed = this.config.routing.candidates.length > 0
 			? ` 모델 요청은 설정된 provider/model/thinkingLevel 후보들에 가중치 비율로 분배되고, provider마다 동시 요청 한도가 있다. 남은 쿼터가 소진된 provider는 건너뛰고 다른 후보로 처리한다.`
 			: "";
-		const limit = `전체 스웜의 동시 API 요청은 최대 ${this.config.runtime.maxConcurrentRequests}개다. 한도를 넘는 요청은 실패하지 않고 차례를 기다린다.${routed}`;
+		const limit = `전체 스웜의 동시 API 요청은 최대 ${this.router?.globalLimit ?? this.config.runtime.maxConcurrentRequests}개다(활성 provider 동시성 합). 한도를 넘는 요청은 실패하지 않고 차례를 기다린다.${routed}`;
 		if (conversationId === SUPERVISOR_CONVERSATION) return `너는 이 스웜의 슈퍼바이저다. ${limit}`;
 		const state: SwarmState = (await this.harness.snapshot(SwarmStateDoc, BACKGROUND_CONTEXT)) ?? emptyState();
 		const project = projectOfConversation(state, conversationId);

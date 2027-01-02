@@ -9,7 +9,7 @@
  */
 import { existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { loadConfig, type SwarmConfig } from "./config.ts";
+import { loadConfig, totalModelConcurrency, type SwarmConfig } from "./config.ts";
 import {
 	collectAgents,
 	processStartMs,
@@ -111,7 +111,7 @@ async function buildFrame(config: SwarmConfig, width: number, intervalSeconds: n
 			now,
 			width,
 			height: FRAME_HEIGHT,
-			maxConcurrent: config.runtime.maxConcurrentRequests,
+			maxConcurrent: totalModelConcurrency(config),
 			paused: false,
 			color: false,
 			usage: cache.usage,
@@ -125,7 +125,7 @@ async function buildFrame(config: SwarmConfig, width: number, intervalSeconds: n
 			now,
 			width,
 			height: FRAME_HEIGHT,
-			maxConcurrent: config.runtime.maxConcurrentRequests,
+			maxConcurrent: totalModelConcurrency(config),
 			paused: false,
 			color: false,
 			error,

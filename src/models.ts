@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { CredentialStore } from "@earendil-works/pi-ai";
 import type { Release, Semaphore } from "./concurrency.ts";
-import type { AgentConfig, SwarmConfig, ThinkingLevel } from "./config.ts";
+import { totalModelConcurrency, type AgentConfig, type SwarmConfig, type ThinkingLevel } from "./config.ts";
 import type { FailoverKind } from "./failures.ts";
 import { QuotaManager, resolveQuotaApiKey, type QuotaProbeSpec } from "./quota.ts";
 import { AllCandidatesUnavailableError, Router, candidateKey, type ResolvedCandidate } from "./routing.ts";
@@ -659,7 +659,8 @@ export async function createModels(config: SwarmConfig, log?: (message: string) 
 		candidates: resolved,
 		config: config.routing,
 		quota,
-		globalLimit: config.runtime.maxConcurrentRequests,
+		// No separate global bottleneck: the total equals the sum of enabled provider caps.
+		globalLimit: totalModelConcurrency(config),
 		providerLimits,
 		log,
 	});

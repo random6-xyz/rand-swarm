@@ -7,7 +7,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { loadConfig } from "../src/config.ts";
+import { loadConfig, totalModelConcurrency } from "../src/config.ts";
 import { createModels, routeModels } from "../src/models.ts";
 import {
 	QuotaManager,
@@ -429,6 +429,35 @@ test("routing: a disabled provider is dropped from candidates and quota probes",
 	} finally {
 		if (previous === undefined) delete process.env.RAND_SWARM_TEST_A_KEY;
 		else process.env.RAND_SWARM_TEST_A_KEY = previous;
+	}
+});
+
+test("routing: total concurrency is the sum of enabled provider caps, not the runtime default", async () => {
+	const dir = tempDir();
+	const modelsPath = miniModelsFile(dir);
+	const previousA = process.env.RAND_SWARM_TEST_A_KEY;
+	const previousB = process.env.RAND_SWARM_TEST_B_KEY;
+	process.env.RAND_SWARM_TEST_A_KEY = "test-key";
+	process.env.RAND_SWARM_TEST_B_KEY = "test-key";
+	try {
+		const config = loadConfig(
+			configFile(
+				`dataDir: ${dir}\nmodels: ${modelsPath}\n` +
+					`runtime:\n  maxConcurrentRequests: 3\n` +
+					`agents:\n  defaults: { provider: a, model: ma }\n` +
+					`providers:\n  a:\n    maxConcurrent: 5\n  b:\n    maxConcurrent: 10\n` +
+					`routing:\n  candidates:\n    - { provider: a, model: ma }\n    - { provider: b, model: mb }\n`,
+			),
+		);
+		assert.equal(totalModelConcurrency(config), 15);
+		const bundle = await createModels(config);
+		assert.equal(bundle.router?.globalLimit, 15);
+		bundle.router?.close();
+	} finally {
+		if (previousA === undefined) delete process.env.RAND_SWARM_TEST_A_KEY;
+		else process.env.RAND_SWARM_TEST_A_KEY = previousA;
+		if (previousB === undefined) delete process.env.RAND_SWARM_TEST_B_KEY;
+		else process.env.RAND_SWARM_TEST_B_KEY = previousB;
 	}
 });
 

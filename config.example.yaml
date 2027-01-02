@@ -90,8 +90,9 @@ runtime:
   failureBackoffMs: 300000
   # Idle pulse that hands each project its mail and continues its work. 0 disables it.
   sweepIntervalMs: 900000
-  # Most model (API) requests in flight at once across the whole swarm (supervisor, projects,
-  # and subagents together). Requests over the limit wait their turn instead of failing.
+  # Whole-swarm model request cap when no routing candidates are configured (default 8), and
+  # the default per-provider cap for a provider without maxConcurrent. With routing configured,
+  # the swarm-wide total is the sum of the enabled candidates' provider maxConcurrent caps.
   maxConcurrentRequests: 8
 
 # Per-model compaction thresholds, as percentages of the model's contextWindow in models.json.

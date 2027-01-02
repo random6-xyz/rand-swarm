@@ -6,7 +6,7 @@
  * the refresh, `r` refreshes now. Without a TTY it prints one frame and exits.
  */
 import { existsSync } from "node:fs";
-import { loadConfig, type SwarmConfig } from "./config.ts";
+import { loadConfig, totalModelConcurrency, type SwarmConfig } from "./config.ts";
 import { quotaDatabasePath, readQuotaStates, type ProviderQuotaState } from "./quota.ts";
 import {
 	collectAgents,
@@ -279,7 +279,7 @@ async function main(): Promise<void> {
 			now,
 			width: tty ? terminalWidth() : width,
 			height: tty ? terminalHeight() : height,
-			maxConcurrent: config.runtime.maxConcurrentRequests,
+			maxConcurrent: totalModelConcurrency(config),
 			paused,
 			color,
 			usage,
@@ -300,7 +300,7 @@ async function main(): Promise<void> {
 			now: Date.now(),
 			width,
 			height,
-			maxConcurrent: config.runtime.maxConcurrentRequests,
+			maxConcurrent: totalModelConcurrency(config),
 			paused: false,
 			color: false,
 			usage,

@@ -146,14 +146,16 @@ Supervisor (root conversation)
   side — at least two subagents per project while there is work, up to the project's
   `recommendedParallelSubagents`. The supervisor sweep does not nudge a project that has live
   background subagents.
-- **The global API concurrency cap is enforced, not just described.** `runtime.maxConcurrentRequests`
-  (default 8) limits how many model requests the whole swarm — supervisor, projects, and
-  subagents together — has in flight at once. `src/concurrency.ts` is a FIFO semaphore, and
-  `limitModels()` in `src/models.ts` wraps the harness's `Models` so every provider request
-  (`streamSimple`, `completeSimple`, deferred polls, codemode model tools) takes a slot and waits
-  its turn when all slots are busy instead of failing. With `routing.candidates` configured,
-  `routeModels()` wraps `Models` instead and adds per-provider caps and candidate selection on
-  top of the global cap.
+- **The API concurrency caps are enforced, not just described.** Without routing,
+  `runtime.maxConcurrentRequests` (default 8) limits how many model requests the whole swarm —
+  supervisor, projects, and subagents together — has in flight at once. `src/concurrency.ts` is a
+  FIFO semaphore, and `limitModels()` in `src/models.ts` wraps the harness's `Models` so every
+  provider request (`streamSimple`, `completeSimple`, deferred polls, codemode model tools) takes
+  a slot and waits its turn when all slots are busy instead of failing. With `routing.candidates`
+  configured, `routeModels()` wraps `Models` instead: each provider has its own cap
+  (`providers.<id>.maxConcurrent`, defaulting to `runtime.maxConcurrentRequests`), the global cap
+  is the sum of the enabled candidates' provider caps (`totalModelConcurrency()` in
+  `src/config.ts`), and candidate selection runs per request.
 - **After the first instruction the project agent runs on its own.** It picks the most valuable
   next change, briefs a subagent to do it in a Git worktree under a branch beside the project's
   checkout, checks the result and the pull request's state, merges it when green (if the project
@@ -209,9 +211,10 @@ Supervisor (root conversation)
 ## Failure handling
 
 - One model request: Pi Durable's built-in retry — 5 attempts, 240 s idle timeout, exponential
-  backoff from 2 s. Configured under `runtime` in `config.yaml`. The whole swarm's concurrent
-  model requests are capped by `runtime.maxConcurrentRequests` (FIFO queue, no failures), and each
-  provider additionally capped by `providers.<id>.maxConcurrent`.
+  backoff from 2 s. Configured under `runtime` in `config.yaml`. Without routing, the whole
+  swarm's concurrent model requests are capped by `runtime.maxConcurrentRequests` (FIFO queue, no
+  failures); with routing, each provider is capped by `providers.<id>.maxConcurrent` and the whole
+  swarm's concurrency is the sum of those enabled caps.
 - **Provider routing and quota** (`src/routing.ts`, `src/quota.ts`): `routing.candidates` lists
   `provider/model/thinkingLevel` entries with relative `weight`s. Every agent's requests —
   supervisor, project, subagent, compaction — are routed per request by smooth weighted
