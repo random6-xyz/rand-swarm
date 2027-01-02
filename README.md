@@ -23,7 +23,7 @@ cp config.example.yaml config.yaml
 $EDITOR config.yaml          # projects, channels, the shared GitHub Project
 
 cp .env.example .env         # or export these yourself
-$EDITOR .env                 # DISCORD_BOT_TOKEN and OPENKODO_API_KEY
+$EDITOR .env                 # DISCORD_BOT_TOKEN, OPENKODO_API_KEY, OPENCODE_API_KEY, ROUTERPLUS_API_KEY
 ```
 
 `config.yaml` and `.env` are git-ignored. The swarm is self-contained about credentials: the
@@ -192,11 +192,16 @@ fail over when one provider runs out of quota. Configure it in `config.yaml`:
 
 ```yaml
 providers:
-  openkodo:
+  opencode-go:
     maxConcurrent: 2          # per-provider request cap
     quota:
       kind: opencode-go
       url: https://opencode.ai/inference/go/v1/usage
+  openkodo:
+    maxConcurrent: 2
+    quota:
+      kind: openkodo
+      url: https://api.openkodo.ai/api/plugin/usage
   routerplus:
     maxConcurrent: 3
     quota:
@@ -206,7 +211,8 @@ providers:
 
 routing:
   candidates:
-    - { provider: openkodo, model: deepseek-v4.1-flash-1214, thinkingLevel: high, weight: 3 }
+    - { provider: opencode-go, model: deepseek-v4.1-flash, thinkingLevel: high, weight: 1 }
+    - { provider: openkodo, model: deepseek-v4.1-flash-1214, thinkingLevel: high, weight: 1 }
     - { provider: routerplus, model: deepseek/deepseek-v4.1-flash-1214, thinkingLevel: high, weight: 1 }
   quotaPollIntervalMs: 60000
   cacheTtlMs: 30000
@@ -216,11 +222,17 @@ routing:
   conversation's own `model`/`thinkingLevel` stays stored, but the router selects a candidate per
   request and rewrites the model and thinking level. Weights use smooth weighted round-robin
   among the candidates that are currently usable, so a 3:1 split produces `A A B A ...`.
+- `providers.<id>.enabled: false` turns a provider off: it is excluded from routing candidates,
+  skipped by quota polling, and its API key is not required at boot (default: `true`). Routing
+  candidates of disabled providers are dropped with a boot log line; if every candidate is
+  disabled the boot fails with a clear error. With routing off, an agent configured on a disabled
+  provider fails at boot.
 - `providers.<id>.maxConcurrent` caps how many requests may be in flight to that provider; the
   swarm-wide `runtime.maxConcurrentRequests` still caps the total. Requests queue (FIFO) instead
   of failing.
-- Quota probes read OpenCode Go's `rolling`/`weekly`/`monthly` windows (remaining = 100 − percent)
-  and RouterPlus Pass windows (`pass`, `pass-first-day`, ...). A provider whose remaining quota
+- Quota probes read OpenCode Go's `rolling`/`weekly`/`monthly` windows, OpenKodo's
+  `window_5h`/`window_7d`/`monthly` windows (`api.openkodo.ai/api/plugin/usage`), and RouterPlus
+  Pass windows (`pass`, `pass-first-day`, ...), all with remaining = 100 − used percent. A provider whose remaining quota
   reaches `reservePercent` (default 0) is skipped until the latest reset time among its exhausted
   windows; the remaining candidates take its share. Snapshot state and reset times live in
   `data/quota.sqlite`, survive restarts, and appear on the monitor's `quota ...` line.
@@ -228,8 +240,13 @@ routing:
   quota errors cool the provider down for `quotaErrorCooldownMs`, transient errors for
   `errorCooldownMs`, and authentication failures block it until restart. If every candidate is
   unavailable the request fails so Pi Durable's retry/backoff and the 5-minute resume apply.
-- `models.json` supplies each provider's key through its `apiKey` (`$OPENKODO_API_KEY`,
-  `$ROUTERPLUS_API_KEY`); `providers.<id>.quota.apiKey` can override it for the probe.
+- `models.json` supplies each provider's key through its `apiKey` (`$OPENCODE_API_KEY` for
+  `opencode-go`, `$OPENKODO_API_KEY`, `$ROUTERPLUS_API_KEY`); `providers.<id>.quota.apiKey` can
+  override it for the probe.
+- **OpenCode Go** is the `opencode-go` provider in `models.json`: its models are the Go text
+  catalog (chat/completions, responses, anthropic-messages, and Gemini APIs under
+  `https://opencode.ai/inference/go/...`), keyed by `OPENCODE_API_KEY`. The provider id makes
+  Pi send the required `x-opencode-session` header per conversation.
 
 ## Develop
 

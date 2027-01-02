@@ -8,11 +8,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { loadConfig } from "../src/config.ts";
-import { routeModels } from "../src/models.ts";
+import { createModels, routeModels } from "../src/models.ts";
 import {
 	QuotaManager,
 	computeExhaustedUntil,
 	parseOpencodeGoUsage,
+	parseOpenkodoUsage,
 	parseRouterplusUsage,
 	quotaDatabasePath,
 	readQuotaStates,
@@ -111,6 +112,28 @@ test("quota: OpenCode Go usage becomes remaining percentages", () => {
 		parseOpencodeGoUsage({ usage: { rolling: { percent: 10 }, weekly: { percent: 20 } } }, ["weekly"]).map((w) => w.id),
 		["weekly"],
 	);
+});
+
+test("quota: OpenKodo plugin usage becomes remaining percentages", () => {
+	const windows = parseOpenkodoUsage({
+		api_version: 1,
+		plan: "Pro",
+		plan_code: "pro",
+		plan_used_pct: 19.3,
+		window_5h_used_pct: 94.4,
+		window_7d_used_pct: 38.6,
+		resets_5h_at: "2027-01-02T16:00:00Z",
+		resets_7d_at: "2027-01-07T10:00:00Z",
+		period_end: "2027-02-01T10:00:00Z",
+	});
+	assert.deepEqual(windows.map((w) => w.id), ["window_5h", "window_7d", "monthly"]);
+	const byId = Object.fromEntries(windows.map((w) => [w.id, w]));
+	assert.ok(Math.abs(byId.window_5h!.remainingPercent - 5.6) < 1e-9);
+	assert.ok(Math.abs(byId.window_7d!.remainingPercent - 61.4) < 1e-9);
+	assert.ok(Math.abs(byId.monthly!.remainingPercent - 80.7) < 1e-9);
+	assert.equal(byId.window_5h!.resetsAt, "2027-01-02T16:00:00Z");
+	assert.equal(byId.monthly!.resetsAt, "2027-02-01T10:00:00Z");
+	assert.deepEqual(parseOpenkodoUsage({ plan_used_pct: 10, window_7d_used_pct: 20 }, ["window_7d"]).map((w) => w.id), ["window_7d"]);
 });
 
 test("quota: RouterPlus Pass windows parse and can be filtered to the pass window", () => {
@@ -347,4 +370,86 @@ test("routing: a fatal request error is returned without failover", async () => 
 	assert.deepEqual(calls, ["p1"]);
 	assert.equal(events.at(-1)?.type, "error");
 	assert.equal((await stream.result() as any).errorMessage, "400 invalid request");
+});
+
+test("config: provider enabled defaults to true and accepts false", () => {
+	const config = loadConfig(
+		configFile(
+			`${BASE_CONFIG}providers:\n  openkodo:\n    enabled: false\n  routerplus:\n    maxConcurrent: 2\n`,
+		),
+	);
+	assert.equal(config.providers.openkodo?.enabled, false);
+	assert.equal(config.providers.routerplus?.enabled, true);
+});
+
+function miniModelsFile(dir: string): string {
+	const path = join(dir, "models.json");
+	writeFileSync(
+		path,
+		JSON.stringify({
+			providers: {
+				a: {
+					name: "a",
+					baseUrl: "https://example.com/v1",
+					apiKey: "$RAND_SWARM_TEST_A_KEY",
+					api: "openai-completions",
+					models: [{ id: "ma", reasoning: true, contextWindow: 1000, maxTokens: 100 }],
+				},
+				b: {
+					name: "b",
+					baseUrl: "https://example.com/v1",
+					apiKey: "$RAND_SWARM_TEST_B_KEY",
+					api: "openai-completions",
+					models: [{ id: "mb", reasoning: true, contextWindow: 1000, maxTokens: 100 }],
+				},
+			},
+		}),
+	);
+	return path;
+}
+
+test("routing: a disabled provider is dropped from candidates and quota probes", async () => {
+	const dir = tempDir();
+	const modelsPath = miniModelsFile(dir);
+	const previous = process.env.RAND_SWARM_TEST_A_KEY;
+	process.env.RAND_SWARM_TEST_A_KEY = "test-key";
+	delete process.env.RAND_SWARM_TEST_B_KEY;
+	try {
+		const config = loadConfig(
+			configFile(
+				`dataDir: ${dir}\nmodels: ${modelsPath}\n` +
+					`agents:\n  defaults: { provider: a, model: ma }\n` +
+					`providers:\n  a:\n    maxConcurrent: 2\n  b:\n    enabled: false\n    quota:\n      kind: opencode-go\n      url: https://example.com/usage\n` +
+					`routing:\n  candidates:\n    - { provider: a, model: ma, thinkingLevel: high }\n    - { provider: b, model: mb, thinkingLevel: high }\n`,
+			),
+		);
+		const bundle = await createModels(config);
+		assert.deepEqual(bundle.router?.candidates.map((candidate) => candidate.provider), ["a"]);
+		bundle.router?.close();
+	} finally {
+		if (previous === undefined) delete process.env.RAND_SWARM_TEST_A_KEY;
+		else process.env.RAND_SWARM_TEST_A_KEY = previous;
+	}
+});
+
+test("routing: every candidate disabled fails at boot; routing off rejects a disabled agent provider", async () => {
+	const dir = tempDir();
+	const modelsPath = miniModelsFile(dir);
+	const allDisabled = loadConfig(
+		configFile(
+			`dataDir: ${dir}\nmodels: ${modelsPath}\n` +
+				`agents:\n  defaults: { provider: a, model: ma }\n` +
+				`providers:\n  a: { enabled: false }\n  b: { enabled: false }\n` +
+				`routing:\n  candidates:\n    - { provider: a, model: ma, thinkingLevel: high }\n    - { provider: b, model: mb, thinkingLevel: high }\n`,
+		),
+	);
+	await assert.rejects(() => createModels(allDisabled), /every routing candidate belongs to a disabled provider/);
+	const routingOff = loadConfig(
+		configFile(
+			`dataDir: ${dir}\nmodels: ${modelsPath}\n` +
+				`agents:\n  defaults: { provider: a, model: ma }\n` +
+				`providers:\n  a: { enabled: false }\n`,
+		),
+	);
+	await assert.rejects(() => createModels(routingOff), /agents\.supervisor uses provider "a", which is disabled/);
 });

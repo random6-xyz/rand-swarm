@@ -6,7 +6,7 @@
  * the refresh, `r` refreshes now. Without a TTY it prints one frame and exits.
  */
 import { existsSync } from "node:fs";
-import { loadConfig } from "./config.ts";
+import { loadConfig, type SwarmConfig } from "./config.ts";
 import { quotaDatabasePath, readQuotaStates, type ProviderQuotaState } from "./quota.ts";
 import {
 	collectAgents,
@@ -102,23 +102,35 @@ export function renderMonitor(state: MonitorState): string[] {
 			: line3,
 	);
 
-	// Provider quota line: remaining percent, and why a provider is currently skipped.
+	// Enabled providers' remaining quota by window, e.g.
+	// `quota routerplus monthly 80% · opencode-go 5h 60% weekly 40% monthly 75%`.
+	// Each window at 2% or less left (98%+ used) is painted red when color is available.
 	if (state.providers && state.providers.length > 0) {
-		const parts = state.providers.map((provider) => {
-			const remaining =
-				provider.windows.length > 0 ? Math.min(...provider.windows.map((window) => window.remainingPercent)) : undefined;
-			let text = provider.provider;
-			if (remaining !== undefined) text += ` ${Math.round(remaining)}% left`;
-			if (provider.exhaustedUntil !== undefined && provider.exhaustedUntil > now) {
-				text += ` exhausted until ${new Date(provider.exhaustedUntil).toISOString().slice(11, 16)}Z`;
-			} else if (provider.cooldownUntil !== undefined && provider.cooldownUntil > now) {
-				text += ` cooldown ${Math.max(0, Math.round((provider.cooldownUntil - now) / 1000))}s`;
-			} else if (provider.lastError) {
-				text += ` probe error`;
+		const tokens: { text: string; danger: boolean }[] = [{ text: "quota ", danger: false }];
+		state.providers.forEach((provider, index) => {
+			if (index > 0) tokens.push({ text: " · ", danger: false });
+			tokens.push({ text: provider.provider, danger: false });
+			if (provider.windows.length === 0) {
+				tokens.push({ text: " -", danger: false });
+				return;
 			}
-			return text;
+			for (const window of provider.windows) {
+				tokens.push({
+					text: ` ${windowLabel(window.id)} ${Math.round(window.remainingPercent)}%`,
+					danger: window.remainingPercent <= 2,
+				});
+			}
 		});
-		lines.push(truncate(`quota ${parts.join(" · ")}`, width));
+		let used = 0;
+		let line = "";
+		for (const token of tokens) {
+			if (used >= width) break;
+			const text = token.text.slice(0, width - used);
+			if (text.length === 0) break;
+			line += color && token.danger ? paint(text, "31", true) : text;
+			used += text.length;
+		}
+		lines.push(line);
 	}
 
 	lines.push(dim("─".repeat(width)));
@@ -169,6 +181,43 @@ export function renderMonitor(state: MonitorState): string[] {
 			: "q quit  p pause  r refresh · every 1s";
 	lines.push(truncate(footer, width));
 	return lines.slice(0, state.height);
+}
+
+/** Short label that tells which quota window a percentage belongs to. */
+function windowLabel(id: string): string {
+	switch (id) {
+		case "rolling":
+		case "window_5h":
+			return "5h";
+		case "weekly":
+		case "window_7d":
+			return "7d";
+		case "monthly":
+		case "pass":
+			return "monthly";
+		case "pass-first-day":
+			return "24h";
+		case "key-limit":
+			return "key";
+		case "key-monthly-cap":
+			return "key-monthly";
+		case "org-monthly-cap":
+			return "org-monthly";
+		default:
+			return id;
+	}
+}
+
+/** Quota snapshots for the providers enabled in config.yaml, ready for the monitor frame. */
+export function providerQuotaForMonitor(config: SwarmConfig): ProviderQuotaState[] {
+	const states = new Map(readQuotaStates(quotaDatabasePath(config.dataDir)).map((state) => [state.provider, state]));
+	const result: ProviderQuotaState[] = [];
+	for (const [provider, entry] of Object.entries(config.providers)) {
+		if (!entry.enabled) continue;
+		if (!entry.quota || entry.quota.kind === "off") continue;
+		result.push(states.get(provider) ?? { provider, windows: [], checkedAt: 0 });
+	}
+	return result.sort((a, b) => a.provider.localeCompare(b.provider));
 }
 
 async function main(): Promise<void> {
@@ -234,7 +283,7 @@ async function main(): Promise<void> {
 			paused,
 			color,
 			usage,
-			providers: readQuotaStates(quotaDatabasePath(config.dataDir)),
+			providers: providerQuotaForMonitor(config),
 			error,
 		});
 		// Home the cursor, paint every line with its own clear-to-EOL, clear the rest of the screen.
@@ -255,7 +304,7 @@ async function main(): Promise<void> {
 			paused: false,
 			color: false,
 			usage,
-			providers: readQuotaStates(quotaDatabasePath(config.dataDir)),
+			providers: providerQuotaForMonitor(config),
 		}).join("\n")}\n`);
 		return;
 	}

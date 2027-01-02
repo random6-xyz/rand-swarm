@@ -19,10 +19,12 @@ disagree, one of them is a bug.
 - Debian server, Node.js 22.19+ (Node 26 is what it runs on), TypeScript executed directly by
   Node's type stripping — there is no build step and no output directory.
 - Pi Durable 1.11.0, `@earendil-works/pi-codemode` 1.11.0, Node's built-in `node:sqlite`.
-- Models: OpenKodo / DeepSeek 4.1, defined by `models.json` in this repository and keyed by
-  `OPENKODO_API_KEY` from the swarm's own `.env`. **The swarm never reads the machine's Pi agent
-  credentials** — no `~/.pi/agent/models.json`, no `auth.json`, no `$PI_CODING_AGENT_DIR`. The one
-  credential it borrows from the machine is the `gh` CLI's own login, which `gh` reads itself.
+- Providers and models come from `models.json` in this repository: OpenKodo, OpenCode Go
+  (`opencode-go`, the OpenCode Go text catalog under `https://opencode.ai/inference/go/...`,
+  keyed by `OPENCODE_API_KEY`), and RouterPlus (keyed by `ROUTERPLUS_API_KEY`), each key from the
+  swarm's own `.env`. **The swarm never reads the machine's Pi agent credentials** — no
+  `~/.pi/agent/models.json`, no `auth.json`, no `$PI_CODING_AGENT_DIR`. The one credential it
+  borrows from the machine is the `gh` CLI's own login, which `gh` reads itself.
 - The Discord bot is our own client (`src/discord.ts`), derived from the `pi-discord-bridge`
   extension that already runs on this machine, authenticated with the swarm's own bot token
   (`DISCORD_BOT_TOKEN` in `.env`). The deployment's `.env` **overrides the inherited
@@ -214,13 +216,15 @@ Supervisor (root conversation)
   `provider/model/thinkingLevel` entries with relative `weight`s. Every agent's requests —
   supervisor, project, subagent, compaction — are routed per request by smooth weighted
   round-robin over the currently usable candidates, rewriting the model and reasoning level.
-  Quota probes (`opencode-go`, `routerplus-pass`) run in the background and before a stale
+  Quota probes (`opencode-go`, `openkodo`, `routerplus-pass`) run in the background and before a stale
   snapshot is used; snapshots live in `data/quota.sqlite`. A provider with a usage window at or
   below `reservePercent` is skipped until its reset time and the rest renormalise. A request that
   fails before producing content fails over to the next candidate: authentication failures block
   the provider until restart, quota/rate-limit answers cool it down for `quotaErrorCooldownMs`,
   transient errors for `errorCooldownMs`. When no candidate is usable the request fails and the
-  normal retry/backoff/resume above applies.
+  normal retry/backoff/resume above applies. `providers.<id>.enabled: false` (default true)
+  removes the provider from the routing pool and quota polling and waives its key check at boot;
+  disabling every candidate fails the boot.
 - When a run ends without an answer for a reason the swarm can act on (`model_error`,
   `no_model`, `interrupted`, `restart_limit`), it posts an `api_failure` notice to the
   conversation's Discord channel and **resumes the conversation after 5 minutes**, once it is

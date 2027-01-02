@@ -47,13 +47,19 @@ discord:
 # Per-provider concurrency caps and quota probes. A provider whose remaining quota reaches 0 is
 # skipped until its reset time; the other routing candidates take its share.
 #providers:
-#  openkodo:
+#  opencode-go:
+#    enabled: true                           # false: not probed, not routed to, no key needed
 #    maxConcurrent: 2
 #    quota:
 #      kind: opencode-go
 #      url: https://opencode.ai/inference/go/v1/usage
 #      # windows: [rolling, weekly, monthly]  # optional filter
 #      # reservePercent: 0                    # remaining <= reserve counts as exhausted
+#  openkodo:
+#    maxConcurrent: 2
+#    quota:
+#      kind: openkodo
+#      url: https://api.openkodo.ai/api/plugin/usage
 #  routerplus:
 #    maxConcurrent: 3
 #    quota:
@@ -68,6 +74,7 @@ discord:
 #routing:
 #  candidates:
 #    - { provider: openkodo, model: deepseek-v4.1-flash-1214, thinkingLevel: high, weight: 3 }
+#    - { provider: opencode-go, model: deepseek-v4.1-flash, thinkingLevel: high, weight: 1 }
 #    - { provider: routerplus, model: deepseek/deepseek-v4.1-flash-1214, thinkingLevel: high, weight: 1 }
 #  quotaPollIntervalMs: 60000
 #  cacheTtlMs: 30000

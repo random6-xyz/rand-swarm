@@ -8,6 +8,8 @@
  *   where `percent` is used and `100 - percent` is left.
  * - `routerplus-pass`: `GET <url>` returns `{ accounts: [{ id, windows: [{ id, usedPercent, resetsAt }] }] }`
  *   where Pass windows (`pass`, `pass-first-day`, ...) carry `usedPercent`.
+ * - `openkodo`: `GET <url>` returns `{ plan_used_pct, window_5h_used_pct, window_7d_used_pct,
+ *   resets_5h_at, resets_7d_at, period_end }` where each `*_used_pct` is used percent.
  *
  * A snapshot is reused for `routing.cacheTtlMs` and re-probed in the background every
  * `routing.quotaPollIntervalMs`. The latest snapshot lives in SQLite (`quota.sqlite` under
@@ -92,6 +94,31 @@ export function parseRouterplusUsage(body: unknown, filter?: readonly string[]):
 	return windows;
 }
 
+/** Parse `GET https://api.openkodo.ai/api/plugin/usage` into usage windows. */
+export function parseOpenkodoUsage(body: unknown, filter?: readonly string[]): QuotaWindow[] {
+	const raw = body as {
+		plan_used_pct?: number;
+		window_5h_used_pct?: number;
+		window_7d_used_pct?: number;
+		resets_5h_at?: string;
+		resets_7d_at?: string;
+		period_end?: string;
+	} | null;
+	if (!raw || typeof raw !== "object") return [];
+	const items: { id: string; used: unknown; resetsAt: unknown }[] = [
+		{ id: "window_5h", used: raw.window_5h_used_pct, resetsAt: raw.resets_5h_at },
+		{ id: "window_7d", used: raw.window_7d_used_pct, resetsAt: raw.resets_7d_at },
+		{ id: "monthly", used: raw.plan_used_pct, resetsAt: raw.period_end },
+	];
+	const windows: QuotaWindow[] = [];
+	for (const item of items) {
+		if (filter && !filter.includes(item.id)) continue;
+		if (typeof item.used !== "number" || !Number.isFinite(item.used)) continue;
+		windows.push(windowOf(item.id, item.used, item.resetsAt));
+	}
+	return windows;
+}
+
 /**
  * When a probe says the provider is exhausted: the latest reset among exhausted windows (all of
  * them must reset before the provider is usable again). A window without a reset time keeps the
@@ -151,7 +178,9 @@ export async function probeQuota(spec: QuotaProbeSpec, fetchImpl: typeof fetch =
 	const windows =
 		spec.config.kind === "opencode-go"
 			? parseOpencodeGoUsage(body, spec.config.windows)
-			: parseRouterplusUsage(body, spec.config.windows);
+			: spec.config.kind === "openkodo"
+				? parseOpenkodoUsage(body, spec.config.windows)
+				: parseRouterplusUsage(body, spec.config.windows);
 	if (windows.length === 0) throw new Error("quota probe returned no usage windows");
 	return windows;
 }

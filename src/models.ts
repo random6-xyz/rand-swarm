@@ -543,8 +543,31 @@ export async function createModels(config: SwarmConfig, log?: (message: string) 
 		config.agents.project.provider,
 		config.agents.subagent.provider,
 	];
-	const routedProviders = config.routing.candidates.map((candidate) => candidate.provider);
-	checkKeys(file, config.modelsPath, [...profileProviders, ...routedProviders]);
+	const disabled = (provider: string): boolean => config.providers[provider]?.enabled === false;
+	const routingConfigured = config.routing.candidates.length > 0;
+	const enabledCandidates = config.routing.candidates.filter((candidate) => {
+		if (!disabled(candidate.provider)) return true;
+		log?.(`provider ${candidate.provider} is disabled; skipping routing candidate ${candidateKey(candidate)}`);
+		return false;
+	});
+	if (routingConfigured && enabledCandidates.length === 0) {
+		throw new Error("routing: every routing candidate belongs to a disabled provider (providers.<id>.enabled: false)");
+	}
+	if (!routingConfigured) {
+		for (const [role, agent] of Object.entries(config.agents)) {
+			if (disabled(agent.provider)) {
+				throw new Error(
+					`agents.${role} uses provider "${agent.provider}", which is disabled (providers.${agent.provider}.enabled: false)`,
+				);
+			}
+		}
+	}
+	// With routing on, requests only reach enabled candidates; profile models just stay stored
+	// conversation defaults, so their keys are not required when their provider is disabled.
+	const keyProviders = routingConfigured
+		? [...new Set(enabledCandidates.map((candidate) => candidate.provider))]
+		: [...new Set(profileProviders)];
+	checkKeys(file, config.modelsPath, keyProviders);
 
 	const runtime = await ModelRuntime.create({
 		modelsPath: config.modelsPath,
@@ -578,7 +601,7 @@ export async function createModels(config: SwarmConfig, log?: (message: string) 
 
 	const resolved: ResolvedCandidate[] = [];
 	const seen = new Set<string>();
-	for (const candidate of config.routing.candidates) {
+	for (const candidate of enabledCandidates) {
 		const key = candidateKey(candidate);
 		if (seen.has(key)) throw new Error(`routing: duplicate candidate "${key}"`);
 		seen.add(key);
@@ -605,6 +628,7 @@ export async function createModels(config: SwarmConfig, log?: (message: string) 
 
 	const specs: QuotaProbeSpec[] = [];
 	for (const [providerName, providerConfig] of Object.entries(config.providers)) {
+		if (!providerConfig.enabled) continue;
 		const quota = providerConfig.quota;
 		if (!quota || quota.kind === "off") continue;
 		const apiKey = resolveQuotaApiKey(providerName, quota, file.providers?.[providerName]?.apiKey);
@@ -613,7 +637,9 @@ export async function createModels(config: SwarmConfig, log?: (message: string) 
 
 	const providerLimits = new Map<string, number>();
 	for (const [providerName, providerConfig] of Object.entries(config.providers)) {
-		if (providerConfig.maxConcurrent !== undefined) providerLimits.set(providerName, providerConfig.maxConcurrent);
+		if (providerConfig.enabled && providerConfig.maxConcurrent !== undefined) {
+			providerLimits.set(providerName, providerConfig.maxConcurrent);
+		}
 	}
 	for (const candidate of resolved) {
 		if (!providerLimits.has(candidate.provider)) {

@@ -63,8 +63,10 @@ export interface ProjectConfig {
 	channelId?: string;
 }
 
-/** One provider's request cap and quota check. */
+/** One provider's enable flag, request cap, and quota check. */
 export interface ProviderConfig {
+	/** When false, the provider is not probed, not routed to, and needs no API key. Default true. */
+	enabled: boolean;
 	/** Most requests in flight to this provider at once. Absent: `runtime.maxConcurrentRequests`. */
 	maxConcurrent?: number;
 	quota?: QuotaConfig;
@@ -74,7 +76,7 @@ export interface ProviderConfig {
 export type QuotaConfig =
 	| { kind: "off" }
 	| {
-			kind: "opencode-go" | "routerplus-pass";
+			kind: "opencode-go" | "routerplus-pass" | "openkodo";
 			url: string;
 			/** Key literal or `$VAR`; absent: the provider's `apiKey` in models.json. */
 			apiKey?: string;
@@ -293,10 +295,10 @@ function compaction(source: Mapping): CompactionConfig {
 function quotaConfig(raw: unknown, base: string): QuotaConfig {
 	if (!isMapping(raw)) fail(`config: "${base}" must be a mapping`);
 	const kind = optional({ quota: raw }, "quota.kind");
-	if (kind === undefined) fail(`config: "${base}.kind" is required (use off, opencode-go or routerplus-pass)`);
+	if (kind === undefined) fail(`config: "${base}.kind" is required (use off, opencode-go, openkodo or routerplus-pass)`);
 	if (kind === "off") return { kind: "off" };
-	if (kind !== "opencode-go" && kind !== "routerplus-pass") {
-		fail(`config: "${base}.kind" must be one of off, opencode-go, routerplus-pass`);
+	if (kind !== "opencode-go" && kind !== "routerplus-pass" && kind !== "openkodo") {
+		fail(`config: "${base}.kind" must be one of off, opencode-go, openkodo, routerplus-pass`);
 	}
 	const url = required({ quota: raw }, "quota.url");
 	if (!/^https?:\/\//.test(url)) fail(`config: "${base}.url" must be an http(s) URL`);
@@ -336,7 +338,8 @@ function providers(source: Mapping): Record<string, ProviderConfig> {
 	const result: Record<string, ProviderConfig> = {};
 	for (const [name, value] of Object.entries(raw)) {
 		if (!isMapping(value)) fail(`config: "providers.${name}" must be a mapping`);
-		const entry: ProviderConfig = {};
+		const scoped: Mapping = { provider: value };
+		const entry: ProviderConfig = { enabled: boolean(scoped, "provider.enabled", true) };
 		const maxRaw = value.maxConcurrent;
 		if (maxRaw !== undefined && maxRaw !== null) {
 			if (typeof maxRaw !== "number" || !Number.isInteger(maxRaw) || maxRaw < 1) {

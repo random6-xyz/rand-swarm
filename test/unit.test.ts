@@ -806,3 +806,24 @@ test("board items: the URL query picks the item of the right project", () => {
 	assert.equal(selectBoardItem(response, "P_missing"), undefined);
 	assert.equal(selectBoardItem({}, "P_mine"), undefined);
 });
+
+test("monitor: enabled provider quota shows only percentages and turns red at 98% used", () => {
+	const report: AgentReport = { database: "/tmp/state.sqlite", rows: [], finishedSubagents: 0 };
+	const base = {
+		report,
+		now: 1_700_000_000_000,
+		width: 80,
+		height: 20,
+		maxConcurrent: 5,
+		paused: false,
+	};
+	const providers = [
+		{ provider: "routerplus", windows: [{ id: "pass", usedPercent: 98, remainingPercent: 2 }], checkedAt: 1 },
+		{ provider: "opencode-go", windows: [{ id: "monthly", usedPercent: 50, remainingPercent: 50 }], checkedAt: 1 },
+	];
+	const plain = renderMonitor({ ...base, color: false, providers }).join("\n");
+	assert.match(plain, /quota routerplus monthly 2% · opencode-go monthly 50%/);
+	const colored = renderMonitor({ ...base, color: true, providers }).join("\n");
+	assert.match(colored, /\x1b\[31m monthly 2%\x1b\[0m/);
+	assert.ok(!colored.includes("\x1b[31m monthly 50%"));
+});
